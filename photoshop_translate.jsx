@@ -12,7 +12,6 @@
     var OCR_GROUP_NAME = "PSTranslate OCR";
     var OCR_LAYER_PREFIX = "PST_OCR_";
     var OCR_MAX_UPSCALE = 3;
-    var activeSelectionPalette = null;
     var PROGRESS_SCAN_END = 2;
     var PROGRESS_EXPORT_START = 2;
     var PROGRESS_EXPORT_END = 12;
@@ -1490,121 +1489,192 @@
         }
     }
 
-    function closeActiveSelectionPalette() {
-        if (activeSelectionPalette) {
-            try {
-                activeSelectionPalette.close();
-            } catch (e) {
+    function getOcrSessionFile(doc) {
+        var documentId = getDocumentId(doc);
+        var key = (documentId === null || typeof documentId === "undefined")
+            ? "unsaved"
+            : String(documentId);
+        return new File(getDataFolder().fsName + "/ocr_session_" + key + ".json");
+    }
+
+    function loadOcrSessionRegions(doc) {
+        var file = getOcrSessionFile(doc);
+        var regions = [];
+        if (!file.exists) {
+            return regions;
+        }
+        try {
+            var payload = readJson(file);
+            var stored = payload && payload.regions ? payload.regions : [];
+            for (var i = 0; i < stored.length; i++) {
+                var region = stored[i];
+                if (region &&
+                        typeof region.left === "number" &&
+                        typeof region.top === "number" &&
+                        typeof region.width === "number" &&
+                        typeof region.height === "number") {
+                    regions.push({
+                        left: region.left,
+                        top: region.top,
+                        width: region.width,
+                        height: region.height
+                    });
+                }
             }
-            activeSelectionPalette = null;
+            log("Loaded " + regions.length + " raster region(s) from the session file.");
+        } catch (e) {
+            log("Could not read the raster session file: " + e);
+        }
+        return regions;
+    }
+
+    function saveOcrSessionRegions(doc, regions) {
+        try {
+            writeJson(getOcrSessionFile(doc), {
+                documentName: doc.name,
+                documentId: getDocumentId(doc),
+                savedAt: isoNow(),
+                regions: regions
+            });
+        } catch (e) {
+            log("Could not save the raster session file: " + e);
         }
     }
 
+    function clearOcrSessionFile(doc) {
+        try {
+            var file = getOcrSessionFile(doc);
+            if (file.exists) {
+                file.remove();
+            }
+        } catch (e) {
+            log("Could not remove the raster session file: " + e);
+        }
+    }
+
+    function captureSelectionRegion(doc) {
+        var bounds;
+        try {
+            bounds = doc.selection.bounds;
+        } catch (e) {
+            return null;
+        }
+        if (!bounds || bounds.length !== 4) {
+            return null;
+        }
+
+        var normalized = normalizeBounds(bounds);
+        if (normalized[2] - normalized[0] < 2 || normalized[3] - normalized[1] < 2) {
+            return null;
+        }
+
+        // Snap to whole pixels and clamp to the canvas.
+        var left = Math.max(0, Math.round(normalized[0]));
+        var top = Math.max(0, Math.round(normalized[1]));
+        var right = Math.min(Math.round(doc.width.as("px")), Math.round(normalized[2]));
+        var bottom = Math.min(Math.round(doc.height.as("px")), Math.round(normalized[3]));
+        if (right - left < 2 || bottom - top < 2) {
+            return null;
+        }
+
+        return {
+            left: left,
+            top: top,
+            width: right - left,
+            height: bottom - top
+        };
+    }
+
     function runRasterSession(doc, runToken) {
-        closeActiveSelectionPalette();
-        var regions = [];
-        var win = new Window("palette", "PSTranslate - Select text areas");
+        var regions = loadOcrSessionRegions(doc);
+
+        // Capture the selection that already exists before the dialog blocks the canvas.
+        if (hasActiveSelection(doc)) {
+            var captured = captureSelectionRegion(doc);
+            if (captured) {
+                regions.push(captured);
+                log("Raster region " + formatRegionId(regions.length) + " added: " +
+                    captured.left + "," + captured.top + " " +
+                    captured.width + "x" + captured.height + ".");
+            } else {
+                alert("The current selection is too small or outside the canvas.");
+            }
+            doc.selection.deselect();
+            saveOcrSessionRegions(doc, regions);
+        }
+
+        if (!regions.length) {
+            log("Raster mode stopped: no region captured.");
+            alert("No selection found.\n\n" +
+                "Drag a rectangular marquee around one block of text, " +
+                "then run the script again. Repeat for every block.");
+            return;
+        }
+
+        var win = new Window("dialog", "PSTranslate - Text areas");
         win.orientation = "column";
         win.alignChildren = "fill";
         win.margins = 14;
         win.spacing = 8;
 
         var instruction = win.add("statictext", undefined, "", { multiline: true });
-        instruction.preferredSize = [430, 46];
-        instruction.text = "1. Drag a rectangular selection around one block of text.\n" +
-            "2. Click \"Add area\". Repeat for every block. " +
-            "Text from hidden layers is not captured.";
+        instruction.preferredSize = [440, 62];
+        instruction.text = "Areas are captured before this window opens.\n" +
+            "To add another block, click \"Add another area\", drag the next " +
+            "selection, then run the script again.\n" +
+            "Only visible layers are captured.";
 
-        var info = win.add("statictext", undefined, "No areas added yet.");
-        var list = win.add("listbox", undefined, undefined, { multiselect: false });
-        list.preferredSize = [430, 120];
+        var info = win.add("statictext", undefined, regions.length + " area(s) ready.");
+        var areaList = win.add("listbox", undefined, undefined, { multiselect: false });
+        areaList.preferredSize = [440, 120];
 
         var buttonRow = win.add("group");
         buttonRow.alignment = "fill";
-        var addButton = buttonRow.add("button", undefined, "Add area");
-        var undoButton = buttonRow.add("button", undefined, "Remove selected");
+        var addButton = buttonRow.add("button", undefined, "Add another area");
+        var removeButton = buttonRow.add("button", undefined, "Remove selected");
         addButton.alignment = ["fill", "center"];
-        undoButton.alignment = ["fill", "center"];
+        removeButton.alignment = ["fill", "center"];
 
         var bottomRow = win.add("group");
         bottomRow.alignment = "right";
+        var clearButton = bottomRow.add("button", undefined, "Clear list");
         var startButton = bottomRow.add("button", undefined, "Start");
         var cancelButton = bottomRow.add("button", undefined, "Cancel");
 
         function refresh() {
-            list.removeAll();
+            areaList.removeAll();
             for (var i = 0; i < regions.length; i++) {
                 var region = regions[i];
-                list.add(
+                areaList.add(
                     "item",
                     formatRegionId(i + 1) + "  (" +
                         region.left + ", " + region.top + ") " +
                         region.width + " x " + region.height
                 );
             }
-            info.text = regions.length === 0
-                ? "No areas added yet."
-                : regions.length + " area(s) selected.";
+            info.text = regions.length + " area(s) ready.";
             startButton.enabled = regions.length > 0;
-        }
-
-        function addCurrentSelection(showAlerts) {
-            var bounds;
-            try {
-                bounds = doc.selection.bounds;
-            } catch (e) {
-                bounds = null;
-            }
-            if (!bounds || bounds.length !== 4) {
-                if (showAlerts) {
-                    alert("Make a rectangular selection first.");
-                }
-                return false;
-            }
-
-            var normalized = normalizeBounds(bounds);
-            if (normalized[2] - normalized[0] < 2 || normalized[3] - normalized[1] < 2) {
-                if (showAlerts) {
-                    alert("The selection is too small.");
-                }
-                return false;
-            }
-
-            // Snap to whole pixels and clamp to the canvas.
-            var left = Math.max(0, Math.round(normalized[0]));
-            var top = Math.max(0, Math.round(normalized[1]));
-            var right = Math.min(Math.round(doc.width.as("px")), Math.round(normalized[2]));
-            var bottom = Math.min(Math.round(doc.height.as("px")), Math.round(normalized[3]));
-            if (right - left < 2 || bottom - top < 2) {
-                if (showAlerts) {
-                    alert("The selection is outside the canvas.");
-                }
-                return false;
-            }
-
-            regions.push({
-                left: left,
-                top: top,
-                width: right - left,
-                height: bottom - top
-            });
-            log("Raster region " + formatRegionId(regions.length) + " added: " +
-                left + "," + top + " " + (right - left) + "x" + (bottom - top) + ".");
-            doc.selection.deselect();
-            refresh();
-            return true;
+            removeButton.enabled = regions.length > 0;
         }
 
         addButton.onClick = function () {
-            addCurrentSelection(true);
+            saveOcrSessionRegions(doc, regions);
+            win.close(1);
         };
 
-        undoButton.onClick = function () {
-            if (list.selection === null) {
+        removeButton.onClick = function () {
+            if (areaList.selection === null) {
                 alert("Select an area in the list first.");
                 return;
             }
-            regions.splice(list.selection.index, 1);
+            regions.splice(areaList.selection.index, 1);
+            saveOcrSessionRegions(doc, regions);
+            refresh();
+        };
+
+        clearButton.onClick = function () {
+            regions.length = 0;
+            saveOcrSessionRegions(doc, regions);
             refresh();
         };
 
@@ -1612,34 +1682,37 @@
             if (!regions.length) {
                 return;
             }
-            log("Raster processing requested with " + regions.length + " region(s).");
-            win.close();
-            activeSelectionPalette = null;
-            try {
-                startRasterProcessing(doc, regions, runToken);
-            } catch (e) {
-                log("Raster flow failed: " + e);
-                alert("PSTranslate failed:\n" + e +
-                    "\n\nLog:\n" + getLogFile().fsName);
-            }
-        };
-        cancelButton.onClick = function () {
-            win.close();
-            activeSelectionPalette = null;
-            log("Raster mode cancelled from the selection panel.");
+            win.close(2);
         };
 
-        // Entering raster mode already required a selection; capture it right away.
-        if (hasActiveSelection(doc)) {
-            addCurrentSelection(false);
-        }
+        cancelButton.onClick = function () {
+            win.close(0);
+        };
 
         refresh();
-        win.show();
-        // Keep a reference so the palette is not collected while it waits for input.
-        activeSelectionPalette = win;
-        log("Raster selection panel opened.");
-        return win;
+        var result = win.show();
+
+        if (result === 1) {
+            log("Raster mode paused with " + regions.length + " region(s); waiting for the next selection.");
+            alert("Saved " + regions.length + " area(s).\n\n" +
+                "Drag the next block of text, then run the script again.\n" +
+                "Click \"Start\" when every block has been added.");
+            return;
+        }
+        if (result !== 2) {
+            log("Raster mode cancelled from the selection dialog.");
+            return;
+        }
+
+        log("Raster processing requested with " + regions.length + " region(s).");
+        try {
+            startRasterProcessing(doc, regions, runToken);
+            clearOcrSessionFile(doc);
+        } catch (e) {
+            log("Raster flow failed: " + e);
+            alert("PSTranslate failed:\n" + e +
+                "\n\nLog:\n" + getLogFile().fsName);
+        }
     }
 
     function getRegionImageFile(runToken, regionId) {

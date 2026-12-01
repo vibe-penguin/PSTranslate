@@ -53,7 +53,7 @@ JSX 部分无法在命令行验证，最终行为需在目标 Photoshop 版本�
 - 远程：`origin` = `git@github.com:vibe-penguin/PSTranslate.git`（SSH），主分支 `main`。
 - 提交身份：`vibe-penguin` / `codyrshaw@outlook.com`（已在本仓库 `.git/config` 中设置；全局 `~/.gitconfig` 是另一个账号，不要改动）。
 - SSH 认证：仓库 `.git/config` 的 `core.sshcommand` 已指定 `~/.ssh/id_ed25519_personal` 密钥。不要用 `GIT_SSH_COMMAND` 环境变量覆盖它，否则会回退到默认密钥并以另一个 GitHub 账号（`shourongqiang-cmyk`）认证，push 会因无权限被拒。可用 `git push --dry-run origin main` 无副作用地验证推送通道。
-- 当前开发机没有 `node` 和 `gh`（不在 PATH 中），因此 `tests/test_json_compat.js` 暂时无法在本机运行。
+- 当前开发机已安装 Node.js（`C:\Program Files\nodejs\node.exe`，v26.14.0），`tests/test_json_compat.js` 已验证通过。若 Claude Code 会话的 PATH 尚未刷新导致找不到 `node`，可用完整路径运行：`"/c/Program Files/nodejs/node.exe" tests/test_json_compat.js`。本机没有 `gh`（不在 PATH 中），GitHub 操作直接使用 git。
 - 仅在用户明确要求时才 commit / push；push 前先运行上述两套测试并查看 `git status`。
 - 提交信息沿用现有风格：英文、祈使句、简短（如 `Retry only invalid translation layers`）。
 - 仓库在 Windows 上，Git 会提示 LF/CRLF 转换警告，属正常现象，不要为此批量改换行符。

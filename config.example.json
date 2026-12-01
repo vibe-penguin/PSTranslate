@@ -10,5 +10,18 @@
   "batch_size": 20,
   "batch_max_chars": 6000,
   "max_retries": 2,
-  "retry_delay_seconds": 2
+  "retry_delay_seconds": 2,
+  "ocr": {
+    "base_url": "https://api.example.com/v1",
+    "model": "your-vision-model",
+    "api_key": "",
+    "timeout_seconds": 60,
+    "connect_timeout_seconds": 10,
+    "max_retries": 2,
+    "retry_delay_seconds": 2,
+    "max_image_side": 2048,
+    "upscale_below_px": 64,
+    "alignment": "auto",
+    "mask_mode": "solid"
+  }
 }

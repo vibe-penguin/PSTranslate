@@ -9,6 +9,9 @@
 
     var DEBUG = false;
     var DRY_RUN = false;
+    var OCR_GROUP_NAME = "PSTranslate OCR";
+    var OCR_LAYER_PREFIX = "PST_OCR_";
+    var OCR_MAX_UPSCALE = 3;
     var PROGRESS_SCAN_END = 2;
     var PROGRESS_EXPORT_START = 2;
     var PROGRESS_EXPORT_END = 12;
@@ -56,6 +59,10 @@
             return new File(getDataFolder().fsName + "/" + JSON_FILE_NAME);
         }
         return getRunFile("ps_text_layers", ".json", runToken);
+    }
+
+    function getOcrManifestFile(runToken) {
+        return getRunFile("ocr_manifest", ".json", runToken);
     }
 
     function getExitCodeFile(runToken) {
@@ -1020,7 +1027,7 @@
         }
     }
 
-    function runPythonTranslation(jsonFile, progressWindow, runToken) {
+    function runPythonTranslation(jsonFile, progressWindow, runToken, ocrMode) {
         var scriptFolder = getScriptFolder();
         var pythonScript = new File(scriptFolder.fsName + "/" + PYTHON_SCRIPT_NAME);
         var configFile = new File(scriptFolder.fsName + "/" + CONFIG_FILE_NAME);
@@ -1057,6 +1064,9 @@
         }
         if (DRY_RUN) {
             pythonArgs += " --dry-run";
+        }
+        if (ocrMode) {
+            pythonArgs += " --ocr";
         }
 
         var batLines = [];
@@ -1402,9 +1412,745 @@
         return lines.join("\n");
     }
 
+    // ------------------------------------------------------------------
+    // Raster text mode: capture selections, OCR them, rebuild text layers.
+    // ------------------------------------------------------------------
+
+    function askTranslationMode() {
+        var win = new Window("dialog", "PSTranslate");
+        win.orientation = "column";
+        win.alignChildren = "fill";
+        win.margins = 16;
+        win.spacing = 10;
+
+        var label = win.add("statictext", undefined, "What do you want to translate?");
+        var group = win.add("panel");
+        group.orientation = "column";
+        group.alignChildren = "left";
+        group.margins = 12;
+
+        var textLayerRadio = group.add("radiobutton", undefined, "Text layers (existing Type layers)");
+        var rasterRadio = group.add("radiobutton", undefined, "Rasterized text (select areas of flattened art)");
+        textLayerRadio.value = true;
+
+        var note = win.add("statictext", undefined, "", { multiline: true });
+        note.preferredSize = [420, 48];
+        note.text = "Rasterized text mode sends cropped images of your selected areas " +
+            "to a third-party vision API. Do not use it on confidential artwork " +
+            "unless your provider allows it.";
+
+        var buttons = win.add("group");
+        buttons.alignment = "right";
+        var ok = buttons.add("button", undefined, "Continue", { name: "ok" });
+        var cancel = buttons.add("button", undefined, "Cancel", { name: "cancel" });
+        ok.onClick = function () {
+            win.close(1);
+        };
+        cancel.onClick = function () {
+            win.close(0);
+        };
+
+        if (win.show() !== 1) {
+            return null;
+        }
+        return rasterRadio.value ? "raster" : "text";
+    }
+
+    function boundsValueToPx(value) {
+        // Selection bounds come back as UnitValues; tolerate plain numbers too.
+        try {
+            if (value && typeof value.as === "function") {
+                return Number(value.as("px"));
+            }
+        } catch (e) {
+        }
+        return Number(value);
+    }
+
+    function normalizeBounds(selectionBounds) {
+        return [
+            boundsValueToPx(selectionBounds[0]),
+            boundsValueToPx(selectionBounds[1]),
+            boundsValueToPx(selectionBounds[2]),
+            boundsValueToPx(selectionBounds[3])
+        ];
+    }
+
+    function formatRegionId(index) {
+        return index < 10 ? "0" + index : String(index);
+    }
+
+    function collectSelectionRegions(doc) {
+        var regions = [];
+        var win = new Window("palette", "PSTranslate - Select text areas");
+        win.orientation = "column";
+        win.alignChildren = "fill";
+        win.margins = 14;
+        win.spacing = 8;
+
+        var instruction = win.add("statictext", undefined, "", { multiline: true });
+        instruction.preferredSize = [430, 46];
+        instruction.text = "1. Drag a rectangular selection around one block of text.\n" +
+            "2. Click \"Add area\". Repeat for every block. " +
+            "Text from hidden layers is not captured.";
+
+        var info = win.add("statictext", undefined, "No areas added yet.");
+        var list = win.add("listbox", undefined, undefined, { multiselect: false });
+        list.preferredSize = [430, 120];
+
+        var buttonRow = win.add("group");
+        buttonRow.alignment = "fill";
+        var addButton = buttonRow.add("button", undefined, "Add area");
+        var undoButton = buttonRow.add("button", undefined, "Remove selected");
+        addButton.alignment = ["fill", "center"];
+        undoButton.alignment = ["fill", "center"];
+
+        var bottomRow = win.add("group");
+        bottomRow.alignment = "right";
+        var startButton = bottomRow.add("button", undefined, "Start");
+        var cancelButton = bottomRow.add("button", undefined, "Cancel");
+
+        function refresh() {
+            list.removeAll();
+            for (var i = 0; i < regions.length; i++) {
+                var region = regions[i];
+                list.add(
+                    "item",
+                    formatRegionId(i + 1) + "  (" +
+                        region.left + ", " + region.top + ") " +
+                        region.width + " x " + region.height
+                );
+            }
+            info.text = regions.length === 0
+                ? "No areas added yet."
+                : regions.length + " area(s) selected.";
+            startButton.enabled = regions.length > 0;
+        }
+
+        addButton.onClick = function () {
+            var bounds;
+            try {
+                bounds = doc.selection.bounds;
+            } catch (e) {
+                alert("Make a rectangular selection first.");
+                return;
+            }
+            if (!bounds) {
+                alert("Make a rectangular selection first.");
+                return;
+            }
+
+            var normalized = normalizeBounds(bounds);
+            if (normalized[2] - normalized[0] < 2 || normalized[3] - normalized[1] < 2) {
+                alert("The selection is too small.");
+                return;
+            }
+
+            // Snap to whole pixels and clamp to the canvas.
+            var left = Math.max(0, Math.round(normalized[0]));
+            var top = Math.max(0, Math.round(normalized[1]));
+            var right = Math.min(doc.width.as("px"), Math.round(normalized[2]));
+            var bottom = Math.min(doc.height.as("px"), Math.round(normalized[3]));
+            if (right - left < 2 || bottom - top < 2) {
+                alert("The selection is outside the canvas.");
+                return;
+            }
+
+            regions.push({
+                left: left,
+                top: top,
+                width: right - left,
+                height: bottom - top
+            });
+            doc.selection.deselect();
+            refresh();
+        };
+
+        undoButton.onClick = function () {
+            if (list.selection === null) {
+                alert("Select an area in the list first.");
+                return;
+            }
+            regions.splice(list.selection.index, 1);
+            refresh();
+        };
+
+        var accepted = false;
+        startButton.onClick = function () {
+            accepted = true;
+            win.close();
+        };
+        cancelButton.onClick = function () {
+            accepted = false;
+            win.close();
+        };
+
+        refresh();
+        win.show();
+        // Palettes may return from show() immediately; keep the script alive until closed.
+        while (win.visible) {
+            $.sleep(50);
+        }
+        return accepted && regions.length > 0 ? regions : null;
+    }
+
+    function getRegionImageFile(runToken, regionId) {
+        return new File(getDataFolder().fsName + "/ocr_region_" + runToken + "_" + regionId + ".png");
+    }
+
+    function captureRegionToPng(doc, region, regionId, runToken, upscaleBelowPx) {
+        var target = getRegionImageFile(runToken, regionId);
+        var tempDoc = null;
+
+        try {
+            var duplicate = doc.duplicate();
+            tempDoc = app.activeDocument;
+            if (!tempDoc || tempDoc === doc) {
+                throw new Error("Could not duplicate the document for cropping.");
+            }
+
+            // Crop to the region on the duplicate so the source PSD stays untouched.
+            var cropRect = [
+                [region.left, region.top],
+                [region.left + region.width, region.top],
+                [region.left + region.width, region.top + region.height],
+                [region.left, region.top + region.height]
+            ];
+            tempDoc.crop(cropRect);
+
+            // Upscale small regions so short UI text is still legible to the model.
+            var upscale = 1;
+            if (upscaleBelowPx > 0) {
+                var shortest = Math.min(tempDoc.width.as("px"), tempDoc.height.as("px"));
+                if (shortest < upscaleBelowPx) {
+                    upscale = Math.min(
+                        OCR_MAX_UPSCALE,
+                        Math.max(1, Math.ceil(upscaleBelowPx / Math.max(1, shortest)))
+                    );
+                    if (upscale > 1) {
+                        tempDoc.resizeImage(
+                            tempDoc.width.as("px") * upscale,
+                            tempDoc.height.as("px") * upscale
+                        );
+                    }
+                }
+            }
+
+            tempDoc.flatten();
+
+            // Sample the background colour here: the duplicate doc has no user color
+            // samplers, so we never touch the source document's sampler state.
+            var maskColor = sampleDocumentCorners(tempDoc);
+
+            var pngOptions = new PNGSaveOptions();
+            pngOptions.compression = 6;
+            tempDoc.saveAs(target, pngOptions, true, Extension.LOWERCASE);
+            return {
+                file: target,
+                width: Math.round(tempDoc.width.as("px")),
+                height: Math.round(tempDoc.height.as("px")),
+                upscale: upscale,
+                maskColor: maskColor
+            };
+        } finally {
+            if (tempDoc) {
+                try {
+                    tempDoc.close(SaveOptions.DONOTSAVECHANGES);
+                } catch (closeError) {
+                    log("Could not close OCR temp document: " + closeError);
+                }
+            }
+            // The capture opens a duplicate; make sure the source PSD is active again.
+            try {
+                app.activeDocument = doc;
+            } catch (activateError) {
+                log("Could not reactivate the source document: " + activateError);
+            }
+        }
+    }
+
+    function buildOcrManifest(doc, regions, runToken, upscaleBelowPx, progressWindow) {
+        var items = [];
+        var failed = 0;
+
+        for (var i = 0; i < regions.length; i++) {
+            var regionId = formatRegionId(i + 1);
+            setProgressTarget(
+                progressWindow,
+                mapRange(i, 0, regions.length, PROGRESS_EXPORT_START, PROGRESS_EXPORT_END),
+                "Cropping text area " + regionId + "...",
+                i,
+                regions.length,
+                null,
+                false
+            );
+
+            var item = {
+                regionId: regionId,
+                imagePath: "",
+                left: regions[i].left,
+                top: regions[i].top,
+                width: regions[i].width,
+                height: regions[i].height,
+                upscale: 1,
+                maskColor: "",
+                extractedText: "",
+                alignment: "",
+                bbox: null,
+                status: "pending",
+                error: ""
+            };
+
+            try {
+                var capture = captureRegionToPng(doc, regions[i], regionId, runToken, upscaleBelowPx);
+                item.imagePath = capture.file.fsName;
+                item.upscale = capture.upscale;
+                item.maskColor = capture.maskColor ? String(capture.maskColor) : "";
+            } catch (e) {
+                failed++;
+                item.status = "capture_error";
+                item.error = String(e);
+                log("Could not capture region " + regionId + ": " + e);
+            }
+            items.push(item);
+        }
+
+        return { items: items, failed: failed };
+    }
+
+    function writeOcrManifest(jsonFile, doc, items) {
+        var payload = {
+            meta: {
+                schemaVersion: 1,
+                tool: TOOL_NAME,
+                mode: "raster",
+                documentName: doc.name,
+                documentPath: getDocumentPath(doc),
+                documentId: getDocumentId(doc),
+                exportedAt: isoNow(),
+                tempJson: jsonFile.fsName,
+                debug: DEBUG,
+                dryRun: DRY_RUN,
+                photoshopVersion: app.version
+            },
+            regions: items
+        };
+        writeJson(jsonFile, payload);
+        log("Wrote OCR manifest with " + items.length + " region(s) to " + jsonFile.fsName);
+    }
+
+    function findOrCreateOcrGroup(doc) {
+        for (var i = 0; i < doc.layerSets.length; i++) {
+            if (doc.layerSets[i].name === OCR_GROUP_NAME) {
+                return doc.layerSets[i];
+            }
+        }
+        var group = doc.layerSets.add();
+        group.name = OCR_GROUP_NAME;
+        return group;
+    }
+
+    function sampleDocumentCorners(tempDoc) {
+        // Photoshop allows only four color samplers per document and users may
+        // already have their own. The temp duplicate starts empty, so fill it.
+        var samples = [];
+        var samplers = [];
+        var width = Math.max(1, Math.round(tempDoc.width.as("px")));
+        var height = Math.max(1, Math.round(tempDoc.height.as("px")));
+        var inset = 2;
+        var points = [
+            [inset, inset],
+            [Math.max(0, width - inset - 1), inset],
+            [inset, Math.max(0, height - inset - 1)],
+            [Math.max(0, width - inset - 1), Math.max(0, height - inset - 1)]
+        ];
+
+        try {
+            for (var i = 0; i < points.length && tempDoc.colorSamplers.length < 4; i++) {
+                try {
+                    var sampler = tempDoc.colorSamplers.add(points[i]);
+                    samplers.push(sampler);
+                    samples.push(String(sampler.color.rgb.hexValue));
+                } catch (pointError) {
+                    log("Could not sample colour point " + i + ": " + pointError);
+                }
+            }
+        } catch (e) {
+            log("Could not sample region colour: " + e);
+        } finally {
+            for (var j = samplers.length - 1; j >= 0; j--) {
+                try {
+                    samplers[j].remove();
+                } catch (removeError) {
+                }
+            }
+        }
+
+        if (!samples.length) {
+            return null;
+        }
+
+        var counts = {};
+        var best = null;
+        var bestCount = 0;
+        for (var k = 0; k < samples.length; k++) {
+            counts[samples[k]] = (counts[samples[k]] || 0) + 1;
+            if (counts[samples[k]] > bestCount) {
+                bestCount = counts[samples[k]];
+                best = samples[k];
+            }
+        }
+        return best;
+    }
+
+    function hexToRgb(hex) {
+        var value = String(hex).replace(/^#/, "");
+        if (value.length !== 6) {
+            return null;
+        }
+        return {
+            r: parseInt(value.substr(0, 2), 16),
+            g: parseInt(value.substr(2, 2), 16),
+            b: parseInt(value.substr(4, 2), 16)
+        };
+    }
+
+    function createSolidFillLayer(targetSet, name, region, hexColor) {
+        var rgb = hexToRgb(hexColor);
+        if (!rgb) {
+            return null;
+        }
+
+        try {
+            var fillLayer = targetSet.artLayers.add();
+            fillLayer.name = name;
+            var color = new SolidColor();
+            color.rgb.red = rgb.r;
+            color.rgb.green = rgb.g;
+            color.rgb.blue = rgb.b;
+
+            // fill() paints inside the active selection, so restrict it to the region.
+            var doc = app.activeDocument;
+            doc.selection.select([
+                [region.left, region.top],
+                [region.left + region.width, region.top],
+                [region.left + region.width, region.top + region.height],
+                [region.left, region.top + region.height]
+            ]);
+            doc.activeLayer = fillLayer;
+            fillLayer.fill(color);
+            doc.selection.deselect();
+            return fillLayer;
+        } catch (e) {
+            log("Could not create fill layer " + name + ": " + e);
+            return null;
+        }
+    }
+
+    function estimateFontSizeForHeight(text, targetHeight) {
+        // Start from a sane guess; the caller iterates using real layer bounds.
+        var lines = String(text).split("\n").length;
+        var perLine = targetHeight / Math.max(1, lines);
+        return Math.max(1, perLine * 0.85);
+    }
+
+    function createTextLayerForRegion(targetSet, item, yaHeiFontName) {
+        var textLayer = targetSet.artLayers.add();
+        textLayer.kind = LayerKind.TEXT;
+        textLayer.name = OCR_LAYER_PREFIX + item.regionId;
+
+        var textItem = textLayer.textItem;
+        var alignment = item.alignment || "left";
+        var justifications = {
+            left: Justification.LEFT,
+            center: Justification.CENTER,
+            right: Justification.RIGHT
+        };
+
+        var bbox = item.bbox;
+        var blockTop = bbox ? item.top + item.height * bbox[1] : item.top;
+        var blockBottom = bbox ? item.top + item.height * bbox[3] : item.top + item.height;
+        var targetHeight = Math.max(1, blockBottom - blockTop);
+        var boxWidth = bbox
+            ? Math.max(1, item.width * (bbox[2] - bbox[0]))
+            : item.width;
+
+        // Photoshop uses CR as the paragraph separator; LF would collapse.
+        var paragraphText = String(item.extractedText).replace(/\r?\n/g, "\r");
+
+        // Use paragraph text so the layer keeps a fixed box instead of auto-sizing.
+        // Set the type first, then contents, then the box: some Photoshop versions
+        // reset width/height if they are assigned before the contents.
+        textItem.kind = TextType.PARAGRAPHTEXT;
+        textItem.contents = paragraphText;
+        textItem.width = new UnitValue(boxWidth, "px");
+        textItem.height = new UnitValue(targetHeight, "px");
+        textItem.justification = justifications[alignment] || Justification.LEFT;
+        textItem.size = new UnitValue(
+            estimateFontSizeForHeight(paragraphText, targetHeight),
+            "pt"
+        );
+        if (yaHeiFontName) {
+            textItem.font = yaHeiFontName;
+        }
+
+        // Paragraph text clips instead of overflowing; shrink until it fits the box.
+        for (var attempt = 0; attempt < 4; attempt++) {
+            var renderedHeight = textLayer.bounds[3].as("px") - textLayer.bounds[1].as("px");
+            if (renderedHeight <= targetHeight * 1.05 || renderedHeight <= 0) {
+                break;
+            }
+            textItem.size = new UnitValue(
+                Math.max(1, textItem.size.as("pt") * 0.85),
+                "pt"
+            );
+        }
+
+        // Align the rendered block with the region instead of guessing the anchor.
+        var bounds = textLayer.bounds;
+        var offsetY = blockTop - bounds[1].as("px");
+        var offsetX;
+        if (alignment === "center" && bbox) {
+            var blockCenter = item.left + item.width * ((bbox[0] + bbox[2]) / 2);
+            offsetX = blockCenter - (bounds[0].as("px") + bounds[2].as("px")) / 2;
+        } else if (alignment === "right" && bbox) {
+            offsetX = (item.left + item.width * bbox[2]) - bounds[2].as("px");
+        } else {
+            offsetX = (bbox ? item.left + item.width * bbox[0] : item.left) - bounds[0].as("px");
+        }
+        textLayer.translate(new UnitValue(offsetX, "px"), new UnitValue(offsetY, "px"));
+
+        return textLayer;
+    }
+
+    function applyOcrResultLayers(doc, jsonFile, progressWindow, runToken) {
+        var payload = readJson(jsonFile);
+        var meta = payload.meta || {};
+        assertDocumentMatches(meta, doc);
+
+        var regions = payload.regions || [];
+        var maskMode = meta.ocrMaskMode || "solid";
+        var yaHeiFontName = findMicrosoftYaHeiFont();
+
+        if (!yaHeiFontName && !DRY_RUN) {
+            alert("Microsoft YaHei was not found in Photoshop fonts.\n" +
+                "Text layers will be created, but the font will not be forced.");
+            log("Microsoft YaHei font was not found for raster text mode.");
+        }
+
+        var group = findOrCreateOcrGroup(doc);
+        var created = 0;
+        var failed = 0;
+        var skipped = 0;
+
+        for (var i = 0; i < regions.length; i++) {
+            var item = regions[i];
+            setProgressTarget(
+                progressWindow,
+                mapRange(i, 0, regions.length, PROGRESS_APPLY_START, PROGRESS_APPLY_END),
+                "Rebuilding text area " + (item.regionId || (i + 1)) + "...",
+                i,
+                regions.length,
+                null,
+                false
+            );
+
+            if (item.status !== "extracted" || !item.extractedText) {
+                skipped++;
+                if (item.status === "error" || item.status === "capture_error") {
+                    item.status = "apply_error";
+                    item.error = item.error || "Text recognition did not produce text.";
+                    failed++;
+                }
+                continue;
+            }
+
+            if (DRY_RUN) {
+                item.status = "dry-run";
+                skipped++;
+                continue;
+            }
+
+            var previousDialogs = app.displayDialogs;
+            try {
+                app.displayDialogs = DialogModes.NO;
+                if (maskMode === "solid" && item.maskColor) {
+                    createSolidFillLayer(
+                        group,
+                        OCR_LAYER_PREFIX + item.regionId + "_BG",
+                        item,
+                        item.maskColor
+                    );
+                }
+                createTextLayerForRegion(group, item, yaHeiFontName);
+                item.status = "applied";
+                item.error = "";
+                created++;
+                log("Created text layer for region " + item.regionId + ".");
+            } catch (e) {
+                item.status = "apply_error";
+                item.error = String(e);
+                failed++;
+                log("Failed creating text layer for region " + item.regionId + ": " + e);
+            } finally {
+                app.displayDialogs = previousDialogs;
+            }
+        }
+
+        payload.meta = meta;
+        try {
+            writeJson(jsonFile, payload);
+        } catch (writeError) {
+            log("Could not write OCR apply status: " + writeError);
+        }
+
+        var keep = DEBUG || DRY_RUN || failed > 0;
+        if (!keep) {
+            removeTempFile(jsonFile, "OCR manifest");
+            for (var j = 0; j < regions.length; j++) {
+                if (regions[j].imagePath) {
+                    removeTempFile(new File(regions[j].imagePath), "OCR region image");
+                }
+            }
+        } else {
+            log("Kept OCR manifest and region images for debug/dry-run/errors: " + jsonFile.fsName);
+        }
+
+        return {
+            created: created,
+            skipped: skipped,
+            failed: failed,
+            group: group,
+            manifest: jsonFile
+        };
+    }
+
+    function buildRasterSummaryMessage(manifestResult, pythonExitCode, applyResult, translateCounts, totalSeconds) {
+        var lines = [];
+        lines.push("PSTranslate (raster text) complete.");
+        lines.push("Total time: " + formatDuration(totalSeconds));
+        lines.push("Areas selected: " + manifestResult.items.length);
+        lines.push("Areas cropped: " + (manifestResult.items.length - manifestResult.failed));
+        lines.push("Python exit code: " + pythonExitCode);
+
+        if (translateCounts) {
+            lines.push("Translated: " + translateCounts.translated);
+            lines.push("Translation skipped: " + translateCounts.skipped);
+            lines.push("Translation failed: " + translateCounts.failed);
+        }
+
+        lines.push("Text layers created: " + applyResult.created);
+        lines.push("Areas skipped: " + applyResult.skipped);
+        lines.push("Areas failed: " + applyResult.failed);
+        lines.push("");
+        lines.push("The original pixels were left untouched; new layers are in \"" +
+            OCR_GROUP_NAME + "\".");
+        return lines.join("\n");
+    }
+
+    function runRasterFlow(doc, runToken, startedAt) {
+        var progressWindow = null;
+        var ocrConfig = readOcrSettings();
+        try {
+            var regions = collectSelectionRegions(doc);
+            if (!regions) {
+                return null;
+            }
+
+            progressWindow = createProgressWindow(regions.length);
+            setProgressTarget(progressWindow, 0, "Preparing " + regions.length + " text area(s)...", 0, regions.length, null, true);
+
+            var jsonFile = getOcrManifestFile(runToken);
+            var manifest = buildOcrManifest(
+                doc,
+                regions,
+                runToken,
+                ocrConfig.upscaleBelowPx,
+                progressWindow
+            );
+            writeOcrManifest(jsonFile, doc, manifest.items);
+
+            if (!manifest.items.length) {
+                closeProgressWindow(progressWindow);
+                progressWindow = null;
+                alert("No text areas were captured.");
+                return null;
+            }
+
+            var ocrExit = runPythonTranslation(jsonFile, progressWindow, runToken, true);
+            if (ocrExit === 9009) {
+                throw new Error("Python 3 was not found. Install Python 3.8 or newer and try again.");
+            }
+            if (ocrExit !== 0 && ocrExit !== 3) {
+                throw new Error("Text recognition failed. Exit code: " + ocrExit);
+            }
+
+            var applyResult = applyOcrResultLayers(doc, jsonFile, progressWindow, runToken);
+            if (applyResult.created === 0) {
+                closeProgressWindow(progressWindow);
+                progressWindow = null;
+                alert("No text layers were created. Nothing to translate.");
+                return null;
+            }
+
+            // Reuse the existing export -> translate -> apply pipeline on the new layers.
+            var totalTextLayers = countTextLayers(doc);
+            var translateJson = getRunFile("ps_text_layers", ".json", runToken);
+            var exportedCount = exportDocumentText(doc, translateJson, progressWindow, totalTextLayers);
+            var translateExit = runPythonTranslation(translateJson, progressWindow, runToken);
+
+            if (translateExit !== 0 && translateExit !== 3) {
+                throw new Error("Python translation failed. Exit code: " + translateExit);
+            }
+
+            var translateApply = applyTranslatedText(doc, translateJson, progressWindow);
+            var totalSeconds = elapsedSecondsSince(startedAt);
+
+            closeProgressWindow(progressWindow);
+            progressWindow = null;
+            alert(buildRasterSummaryMessage(
+                manifest,
+                ocrExit,
+                applyResult,
+                translateApply.translationSummary,
+                totalSeconds
+            ));
+            return true;
+        } finally {
+            closeProgressWindow(progressWindow);
+        }
+    }
+
+    function readOcrSettings() {
+        // Defaults mirror ps_text_translate.py; the Python side validates for real.
+        var settings = { upscaleBelowPx: 64, maskMode: "solid" };
+        try {
+            var configFile = new File(getScriptFolder().fsName + "/" + CONFIG_FILE_NAME);
+            if (configFile.exists) {
+                var config = readJson(configFile);
+                if (config && config.ocr) {
+                    if (typeof config.ocr.upscale_below_px !== "undefined") {
+                        settings.upscaleBelowPx = Number(config.ocr.upscale_below_px);
+                    }
+                    if (config.ocr.mask_mode) {
+                        settings.maskMode = String(config.ocr.mask_mode);
+                    }
+                }
+            }
+        } catch (e) {
+            log("Could not read OCR settings from config.json: " + e);
+        }
+        return settings;
+    }
+
     function main() {
         if (!app.documents.length) {
             alert("No Photoshop document is open.");
+            return;
+        }
+
+        var mode = askTranslationMode();
+        if (mode === null) {
             return;
         }
 
@@ -1415,6 +2161,26 @@
         var jsonFile = getDefaultJsonFile(runToken);
         var startedAt = new Date().getTime();
         var progressWindow = null;
+
+        if (mode === "raster") {
+            try {
+                app.preferences.rulerUnits = Units.PIXELS;
+                runRasterFlow(doc, runToken, startedAt);
+            } catch (e) {
+                var rasterSeconds = elapsedSecondsSince(startedAt);
+                log("Raster flow failed after " + formatDuration(rasterSeconds) + ": " + e);
+                alert("PSTranslate failed:\n" + e +
+                    "\n\nElapsed: " + formatDuration(rasterSeconds) +
+                    "\n\nLog:\n" + getLogFile().fsName);
+            } finally {
+                try {
+                    doc.activeLayer = originalActiveLayer;
+                } catch (ignored) {
+                }
+                app.preferences.rulerUnits = originalRulerUnits;
+            }
+            return;
+        }
 
         try {
             app.preferences.rulerUnits = Units.PIXELS;

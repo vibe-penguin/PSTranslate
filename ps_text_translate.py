@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import http.client
 import json
@@ -13,6 +14,7 @@ import math
 import os
 import re
 import socket
+import struct
 import sys
 import tempfile
 import time
@@ -36,6 +38,29 @@ DEFAULT_RETRY_DELAY_SECONDS = 2.0
 DEFAULT_STREAM = True
 MAX_LOG_BYTES = 2 * 1024 * 1024
 LOG_BACKUP_COUNT = 3
+
+DEFAULT_OCR_TIMEOUT_SECONDS = 60
+DEFAULT_OCR_MAX_RETRIES = 2
+DEFAULT_OCR_MAX_IMAGE_SIDE = 2048
+DEFAULT_OCR_UPSCALE_BELOW_PX = 64
+OCR_ALIGNMENTS = ("auto", "left", "center", "right")
+OCR_MASK_MODES = ("solid", "none")
+OCR_ALIGNMENT_ALIASES = {
+    "left": "left",
+    "start": "left",
+    "左": "left",
+    "左对齐": "left",
+    "left-aligned": "left",
+    "center": "center",
+    "centre": "center",
+    "middle": "center",
+    "居中": "center",
+    "中": "center",
+    "right": "right",
+    "end": "right",
+    "右": "right",
+    "右对齐": "right",
+}
 
 
 PLACEHOLDER_RE = re.compile(
@@ -294,6 +319,334 @@ def normalize_chat_url(base_url: str) -> str:
     if base.endswith("/chat/completions"):
         return base
     return base + "/chat/completions"
+
+
+def ocr_choice(config: Dict[str, Any], key: str, default: str, allowed: Iterable[str]) -> str:
+    value = config.get(key, default)
+    if not isinstance(value, str):
+        raise ValueError("Config value %s must be a string." % key)
+    normalized = value.strip().lower()
+    if normalized not in allowed:
+        raise ValueError(
+            "Config value %s must be one of: %s." % (key, ", ".join(sorted(allowed)))
+        )
+    return normalized
+
+
+def load_ocr_config(config: Dict[str, Any]) -> Dict[str, Any]:
+    ocr = config.get("ocr")
+    if not isinstance(ocr, dict):
+        raise ValueError("Config must contain an ocr object for text recognition.")
+
+    required = ["base_url", "model"]
+    missing = [
+        key
+        for key in required
+        if not isinstance(ocr.get(key), str) or not ocr[key].strip()
+    ]
+    if missing:
+        raise ValueError("Missing ocr config value(s): " + ", ".join(missing))
+
+    result: Dict[str, Any] = {
+        "base_url": str(ocr["base_url"]).strip(),
+        "model": str(ocr["model"]).strip(),
+    }
+
+    api_key = ocr.get("api_key")
+    if not isinstance(api_key, str) or not api_key.strip():
+        api_key = config.get("api_key", "")
+    result["api_key"] = str(api_key).strip()
+    if not result["api_key"]:
+        raise ValueError("Missing ocr api_key and no top-level api_key to fall back to.")
+
+    parsed_url = urllib.parse.urlparse(normalize_chat_url(result["base_url"]))
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+        raise ValueError("ocr base_url must be a valid http(s) URL.")
+
+    result["timeout_seconds"] = config_int(
+        ocr, "timeout_seconds", DEFAULT_OCR_TIMEOUT_SECONDS, 1
+    )
+    result["connect_timeout_seconds"] = config_int(
+        ocr, "connect_timeout_seconds", DEFAULT_CONNECT_TIMEOUT_SECONDS, 1
+    )
+    result["max_retries"] = config_int(ocr, "max_retries", DEFAULT_OCR_MAX_RETRIES, 0)
+    result["retry_delay_seconds"] = config_float(
+        ocr, "retry_delay_seconds", DEFAULT_RETRY_DELAY_SECONDS, 0.0
+    )
+    result["max_image_side"] = config_int(
+        ocr, "max_image_side", DEFAULT_OCR_MAX_IMAGE_SIDE, 1
+    )
+    result["upscale_below_px"] = config_int(
+        ocr, "upscale_below_px", DEFAULT_OCR_UPSCALE_BELOW_PX, 0
+    )
+    result["temperature"] = config_float(ocr, "temperature", 0.0, 0.0)
+    result["alignment"] = ocr_choice(ocr, "alignment", "auto", OCR_ALIGNMENTS)
+    result["mask_mode"] = ocr_choice(ocr, "mask_mode", "solid", OCR_MASK_MODES)
+    # Vision endpoints are not guaranteed to understand provider-specific extras.
+    result["apply_provider_defaults"] = False
+    # Vision requests are single-shot; streaming adds no value here.
+    result["stream"] = False
+    if "max_tokens" in ocr:
+        result["max_tokens"] = config_int(ocr, "max_tokens", 1, 1)
+    return result
+
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def read_image_dimensions(path: Path) -> Tuple[int, int]:
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(24)
+    except OSError as exc:
+        raise TranslationError("Could not read OCR image %s: %s" % (path, exc)) from exc
+
+    if len(header) < 24 or not header.startswith(PNG_SIGNATURE):
+        raise TranslationError("OCR image is not a valid PNG: %s" % path)
+    if header[12:16] != b"IHDR":
+        raise TranslationError("OCR image has no IHDR chunk: %s" % path)
+
+    width, height = struct.unpack(">II", header[16:24])
+    if width <= 0 or height <= 0:
+        raise TranslationError("OCR image has invalid dimensions: %s" % path)
+    return width, height
+
+
+def encode_image_data_url(path: Path) -> str:
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise TranslationError("Could not read OCR image %s: %s" % (path, exc)) from exc
+    if not data.startswith(PNG_SIGNATURE):
+        raise TranslationError("OCR image is not a valid PNG: %s" % path)
+    return "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+
+
+def build_ocr_messages(item: Dict[str, Any], config: Dict[str, Any]) -> List[Dict[str, Any]]:
+    target_language = str(config.get("target_language", "")).strip() or "the target language"
+    system_prompt = (
+        "You are an OCR engine for Photoshop artwork. "
+        "Transcribe the text in the image exactly as it appears, preserving line breaks. "
+        "Return strict JSON only: "
+        "{\"text\":\"...\",\"alignment\":\"left|center|right\",\"bbox\":[x0,y0,x1,y1]}. "
+        "alignment describes how the text block sits inside the image. "
+        "bbox is the text block's position inside the image as normalized values from 0 to 1. "
+        "Omit a field when you are unsure. "
+        "Do not translate, summarize or explain; the text is translated to %s later."
+    ) % target_language
+    request = {
+        "regionId": str(item["region_id"]),
+        "imageSize": [item["width"], item["height"]],
+    }
+    return [
+        {"role": "system", "content": system_prompt},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": json.dumps(request, ensure_ascii=False)},
+                {"type": "image_url", "image_url": {"url": item["data_url"]}},
+            ],
+        },
+    ]
+
+
+def normalize_alignment(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    return OCR_ALIGNMENT_ALIASES.get(value.strip().lower())
+
+
+def normalize_ocr_bbox(value: Any) -> Optional[List[float]]:
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return None
+
+    numbers: List[float] = []
+    for entry in value:
+        if isinstance(entry, bool) or not isinstance(entry, (int, float)):
+            return None
+        number = float(entry)
+        if not math.isfinite(number) or number < 0.0 or number > 1.0:
+            return None
+        numbers.append(round(number, 4))
+
+    x0, y0, x1, y1 = numbers
+    if x0 >= x1 or y0 >= y1:
+        return None
+    return numbers
+
+
+def parse_ocr_response(raw: str, forced_alignment: Optional[str] = None) -> Dict[str, Any]:
+    data = extract_json_object(raw)
+
+    text = data.get("text")
+    if not isinstance(text, str):
+        raise TranslationError("OCR text must be a string.")
+    normalized_text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized_text:
+        raise TranslationError("OCR text is empty.")
+
+    alignment = normalize_alignment(forced_alignment) if forced_alignment else None
+    if alignment is None:
+        alignment = normalize_alignment(data.get("alignment"))
+    if alignment is None:
+        alignment = "left"
+
+    return {
+        "text": normalized_text,
+        "alignment": alignment,
+        "bbox": normalize_ocr_bbox(data.get("bbox")),
+    }
+
+
+def validate_ocr_payload(data: Dict[str, Any]) -> None:
+    if "regions" not in data or not isinstance(data["regions"], list):
+        raise ValueError("OCR JSON must contain a regions array.")
+
+    seen: Dict[str, int] = {}
+    for index, region in enumerate(data["regions"]):
+        if not isinstance(region, dict):
+            raise ValueError("regions[%s] must be an object." % index)
+        region_id = validate_layer_id(region.get("regionId"), index)
+        if region_id in seen:
+            raise ValueError(
+                "Duplicate regionId %s at regions[%s] and regions[%s]."
+                % (region_id, seen[region_id], index)
+            )
+        seen[region_id] = index
+        image_path = region.get("imagePath")
+        if not isinstance(image_path, str) or not image_path.strip():
+            raise ValueError("regions[%s].imagePath must be a non-empty string." % index)
+
+
+def load_ocr_json(path: Path) -> Dict[str, Any]:
+    with path.open("r", encoding="utf-8-sig") as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict):
+        raise ValueError("Top-level OCR JSON must be an object.")
+    validate_ocr_payload(data)
+    return data
+
+
+def recognize_region(region: Dict[str, Any], config: Dict[str, Any]) -> Dict[str, Any]:
+    image_path = Path(str(region["imagePath"]))
+    width, height = read_image_dimensions(image_path)
+
+    max_side = int(config.get("max_image_side", DEFAULT_OCR_MAX_IMAGE_SIDE))
+    if width > max_side or height > max_side:
+        raise TranslationError(
+            "Region image is %sx%s, which exceeds max_image_side=%s."
+            % (width, height, max_side)
+        )
+
+    item = {
+        "region_id": str(region["regionId"]),
+        "data_url": encode_image_data_url(image_path),
+        "width": width,
+        "height": height,
+    }
+    messages = build_ocr_messages(item, config)
+    raw = call_chat_completion(config, messages)
+
+    forced = None
+    configured_alignment = str(config.get("alignment", "auto")).lower()
+    if configured_alignment in OCR_ALIGNMENT_ALIASES:
+        forced = configured_alignment
+    return parse_ocr_response(raw, forced)
+
+
+def recognize_region_with_retries(
+    region: Dict[str, Any],
+    config: Dict[str, Any],
+    retries: int,
+    retry_delay: float,
+) -> Dict[str, Any]:
+    last_error: Optional[Exception] = None
+    for attempt in range(retries + 1):
+        try:
+            return recognize_region(region, config)
+        except Exception as exc:
+            last_error = exc
+            logging.warning(
+                "OCR region %s attempt %s/%s failed: %s",
+                region.get("regionId"),
+                attempt + 1,
+                retries + 1,
+                exc,
+            )
+            if attempt < retries and retry_delay > 0:
+                time.sleep(retry_delay)
+    raise TranslationError(str(last_error))
+
+
+def process_ocr_manifest(
+    payload: Dict[str, Any],
+    config: Dict[str, Any],
+    dry_run: bool = False,
+    progress: Optional[ProgressReporter] = None,
+) -> Dict[str, int]:
+    retries = int(config.get("max_retries", DEFAULT_OCR_MAX_RETRIES))
+    retry_delay = float(config.get("retry_delay_seconds", DEFAULT_RETRY_DELAY_SECONDS))
+    counts = {"extracted": 0, "failed": 0, "skipped": 0}
+    regions = [region for region in payload.get("regions", []) if isinstance(region, dict)]
+
+    for index, region in enumerate(regions, start=1):
+        region_id = str(region.get("regionId", ""))
+        image_path = Path(str(region.get("imagePath", "")))
+
+        if not image_path.is_file():
+            region["status"] = "error"
+            region["error"] = "OCR image not found: %s" % image_path
+            region["extractedText"] = ""
+            counts["failed"] += 1
+            logging.error("OCR region %s has no image: %s", region_id, image_path)
+            if progress:
+                progress.advance(1, "ocr", "OCR region %s has no image." % region_id)
+            continue
+
+        if dry_run:
+            region["status"] = "dry-run"
+            region["error"] = ""
+            counts["skipped"] += 1
+            if progress:
+                progress.advance(1, "ocr", "Dry-run checked OCR region %s." % region_id)
+            continue
+
+        if progress:
+            progress.write(
+                "ocr", "Recognizing text in region %s (%s/%s)." % (region_id, index, len(regions))
+            )
+
+        started = time.time()
+        try:
+            result = recognize_region_with_retries(region, config, retries, retry_delay)
+        except Exception as exc:
+            region["status"] = "error"
+            region["error"] = str(exc)
+            region["extractedText"] = ""
+            counts["failed"] += 1
+            logging.error("OCR region %s failed: %s", region_id, exc)
+            if progress:
+                progress.advance(1, "ocr", "OCR region %s failed." % region_id)
+            continue
+
+        region["extractedText"] = result["text"]
+        region["alignment"] = result["alignment"]
+        region["bbox"] = result["bbox"]
+        region["status"] = "extracted"
+        region["error"] = ""
+        counts["extracted"] += 1
+        logging.info(
+            "OCR region %s extracted %s character(s) in %.1fs.",
+            region_id,
+            len(result["text"]),
+            time.time() - started,
+        )
+        if progress:
+            progress.advance(1, "ocr", "Extracted text from region %s." % region_id)
+
+    if progress:
+        progress.write("ocr-complete", "Text recognition complete.", done=True)
+    return counts
 
 
 def protect_placeholders(text: str) -> Tuple[str, Dict[str, str]]:
@@ -640,7 +993,7 @@ def build_chat_payload(
     if "max_tokens" in config:
         payload["max_tokens"] = int(config["max_tokens"])
 
-    if is_deepseek_v4_config(config):
+    if config.get("apply_provider_defaults", True) and is_deepseek_v4_config(config):
         # Translation needs structured output, not chain-of-thought reasoning.
         payload["thinking"] = {"type": "disabled"}
         payload["response_format"] = {"type": "json_object"}
@@ -1202,6 +1555,50 @@ def translate_payload(
     return counts
 
 
+def run_ocr(
+    payload: Dict[str, Any],
+    ocr_config: Dict[str, Any],
+    translation_config: Dict[str, Any],
+    args: argparse.Namespace,
+    progress_path: Optional[Path],
+    json_path: Path,
+) -> int:
+    meta = payload.get("meta")
+    if not isinstance(meta, dict):
+        meta = {}
+        payload["meta"] = meta
+
+    ocr_config = dict(ocr_config)
+    ocr_config["target_language"] = translation_config.get("target_language", "")
+    meta["ocrAt"] = utc_now()
+    meta["debug"] = bool(args.debug)
+    meta["dryRun"] = bool(args.dry_run)
+    meta["ocrModel"] = ocr_config.get("model", "")
+    meta["ocrAlignment"] = ocr_config.get("alignment", "auto")
+    meta["ocrMaskMode"] = ocr_config.get("mask_mode", "solid")
+
+    progress = ProgressReporter(progress_path, len(payload.get("regions", [])))
+    progress.write("ocr-starting", "Starting text recognition.")
+
+    try:
+        counts = process_ocr_manifest(payload, ocr_config, args.dry_run, progress)
+        meta["ocrSummary"] = counts
+        save_json(json_path, payload)
+    except Exception as exc:
+        logging.exception("OCR run failed before JSON could be saved: %s", exc)
+        progress.write("error", str(exc), done=True)
+        return 1
+
+    progress.write("ocr-complete", "OCR JSON updated.", done=True)
+    logging.info(
+        "OCR finished. extracted=%s skipped=%s failed=%s",
+        counts["extracted"],
+        counts["skipped"],
+        counts["failed"],
+    )
+    return 0 if counts["failed"] == 0 else 3
+
+
 def parse_args(argv: List[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Translate Photoshop text-layer JSON.")
     parser.add_argument("--json", default=str(DEFAULT_JSON_PATH), help="Path to the temp JSON exported by Photoshop.")
@@ -1209,6 +1606,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     parser.add_argument("--progress", default="", help="Optional path to a progress JSON file for Photoshop UI polling.")
     parser.add_argument("--dry-run", action="store_true", help="Validate JSON and placeholder protection without calling the LLM.")
     parser.add_argument("--debug", action="store_true", help="Enable verbose logs and keep the temp JSON during Photoshop apply.")
+    parser.add_argument("--ocr", action="store_true", help="Recognize text in region images instead of translating text layers.")
     return parser.parse_args(argv)
 
 
@@ -1226,11 +1624,15 @@ def main(argv: List[str]) -> int:
         logging.info("Progress file: %s", progress_path)
 
     try:
-        payload = load_json(json_path)
+        payload = (load_ocr_json if args.ocr else load_json)(json_path)
         config = load_config(config_path)
+        ocr_config = load_ocr_config(config) if args.ocr else None
     except Exception as exc:
         logging.error("Startup failed: %s", exc)
         return 2
+
+    if args.ocr:
+        return run_ocr(payload, ocr_config, config, args, progress_path, json_path)
 
     meta = payload.get("meta")
     if not isinstance(meta, dict):

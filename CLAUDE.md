@@ -17,11 +17,27 @@ PSTranslate 在 Photoshop 桌面版（Windows）中递归读取当前 PSD 的文
 
 Python 退出码：0 全部成功；1 未处理错误；2 JSON 或配置加载失败；3 JSON 已完成但有图层失败（JSX 接受 0 和 3，其他视为失败）。
 
+### 光栅文字模式（raster）
+
+模式选择由 `askTranslationMode()` 弹窗完成，选择 Rasterized text 后进入 `runRasterFlow()`：
+
+1. `collectSelectionRegions()`：非模态 palette，用户逐段框选，点击 Add area 记录 `doc.selection.bounds`，编号 01、02……
+2. `buildOcrManifest()`：每段调用 `captureRegionToPng()` —— 复制文档 → 裁剪 → 小图放大（`ocr.upscale_below_px`，最多 3 倍）→ 展平 → 四角采样底色 → 存 PNG 到 `%TEMP%\PSTranslate\ocr_region_<runToken>_<id>.png`，同时写入 `ocr_manifest_<runToken>.json`。
+3. Python 以 `--ocr` 运行：读取 manifest，逐个区域调视觉 API，写回 `extractedText` / `alignment` / `bbox` / `status`。
+4. `applyOcrResultLayers()`：在 `PSTranslate OCR` 组内，先按 `mask_mode` 建底色矩形图层（颜色取自清单里的 `maskColor`），再建段落文字图层，字号按渲染高度迭代逼近，位置按 bbox 对齐。
+5. 之后复用原有的导出 → 翻译 → 回写流程，产物是最终译文。
+
+Python 侧 OCR 相关入口：`load_ocr_config`、`read_image_dimensions`（只读 PNG IHDR，不依赖 Pillow）、`encode_image_data_url`、`build_ocr_messages`、`parse_ocr_response`、`process_ocr_manifest`、`run_ocr`。
+
 ## 常用命令
 
 ```bash
 # Python 回归测试（不调用真实 API，不需要 Photoshop），在仓库根目录运行
 python -m unittest discover -s tests -v
+
+# 单个模块：翻译 / OCR
+python -m unittest tests.test_ps_text_translate -v
+python -m unittest tests.test_ocr -v
 
 # JSON 兼容解析器测试（需 Node.js，仅开发用；必须在仓库根目录运行，因为读取相对路径 photoshop_translate.jsx）
 node tests/test_json_compat.js
@@ -43,6 +59,12 @@ JSX 部分无法在命令行验证，最终行为需在目标 Photoshop 版本�
 - `config.json` 含真实 API key，已被 `.gitignore` 忽略；只修改 `config.example.json`。环境变量 `PST_LLM_API_KEY` / `OPENAI_API_KEY` 优先于配置文件。绝不提交、打印或在日志中输出 API key。
 - DeepSeek V4（官方域名 + `deepseek-v4-*`）会自动附加 `thinking: disabled` 和 `response_format: json_object`。
 - 新增配置项时需同时修改：`load_config` 校验、`config.example.json`、README 配置表，并补充测试。
+- 光栅模式必须保持非破坏性：不删除、不隐藏、不栅格化原始像素图层；新图层只放在 `PSTranslate OCR` 组内。原始像素图层由用户自行处理。
+- 光栅模式会把**图片像素**发给第三方视觉 API，与"只发送文字"的旧约定不同。任何改动都必须保留提示与 README 中的隐私说明，不得改成静默默认开启。
+- OCR 图片尺寸校验在 Python（`ocr.max_image_side`，超限直接报错不发请求），放大在 JSX 存图前完成。不要在 Python 引入 Pillow。
+- 颜色采样只在临时副本文档上做：Photoshop 每个文档最多 4 个取样器，不能占用用户原有取样器。
+- 视觉模型返回的 `bbox` 可能缺失或非法，`parse_ocr_response` 会丢弃并退回左对齐；不要让它变成硬依赖。
+- JSX 的 `runPythonTranslation(jsonFile, progressWindow, runToken, ocrMode)` 第 4 个参数为真时追加 `--ocr`。
 
 ## 忽略与本地文件
 

@@ -19,6 +19,7 @@ PSTranslate 在 Photoshop 桌面版中递归读取当前 PSD 的文字图层，�
 - 不主动写回字号、颜色、位置、宽高或对齐属性。
 - 隐藏缺失字体的 Replace 对话框；找不到微软雅黑时提示并停止强制换字体。
 - 普通模式成功后删除临时 JSON；Debug、Dry-run 或存在错误时保留。
+- 支持"光栅文字"模式：框选已合并的图片区域，识别其中的文字、重建文字图层，再翻译成目标语言。
 
 ## 文件说明
 
@@ -128,6 +129,61 @@ DeepSeek V4 的推荐配置为：
 运行期间不要关闭 PSD、切换到其他文档或增删文字图层。工具不会自动保存 PSD，因此在确认结果前可以通过 Photoshop 历史记录撤销，或直接关闭且不保存。
 
 一键流程为每次运行生成独立的临时 JSON、进度文件和退出码文件。即使之前强制结束过 Photoshop、旧 Python 仍在后台完成任务，也不会覆盖下一次运行的数据。
+
+## 光栅文字模式
+
+如果 PSD 中的文字已经被合并或栅格化，无法作为文字图层读取，可以使用光栅文字模式。
+
+1. 在 Photoshop 中打开文档。
+2. 运行 `photoshop_translate.jsx`，在弹出窗口中选择 **Rasterized text**。
+3. 用矩形选框框住一段文字，点击 **Add area**。每段文字框一次，会依次编号 01、02……
+4. 全部框选完成后点击 **Start**。
+
+工具会对每个区域执行：复制合并像素 → 新建临时文档并裁剪 → 必要时放大 → 保存 PNG → 调用视觉模型识别文字 → 新建文字图层 → 再走一遍原有的翻译与回写流程。
+
+生成的新图层统一放在名为 `PSTranslate OCR` 的图层组中，命名形如 `PST_OCR_01`。原始像素图层不会被删除、隐藏或栅格化，请自行决定是否隐藏原图层。
+
+注意事项：
+
+- **只识别可见图层**：底层被隐藏的内容不会出现在复制结果中。
+- **文字颜色与底色**：工具会按选区四角采样底色，在新文字下方放一个纯色矩形图层，避免原文字透出。背景是渐变或照片时效果较差，可在配置中设置 `"mask_mode": "none"` 关闭。
+- **字号**：按文字块的实际渲染高度迭代逼近，多行文字整块对齐。
+- **对齐方式**：优先采用视觉模型返回的对齐信息，缺失时退回左对齐。
+- **隐私**：该模式会把所选区域的**图片像素**发送给视觉 API。请勿在禁止外传的客户素材上使用；如项目不允许，请不要选择该模式。
+
+### 光栅文字模式的配置
+
+```json
+"ocr": {
+  "base_url": "https://api.example.com/v1",
+  "model": "your-vision-model",
+  "api_key": "",
+  "timeout_seconds": 60,
+  "connect_timeout_seconds": 10,
+  "max_retries": 2,
+  "retry_delay_seconds": 2,
+  "max_image_side": 2048,
+  "upscale_below_px": 64,
+  "alignment": "auto",
+  "mask_mode": "solid"
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `base_url` | 视觉模型接口地址，需兼容 OpenAI Chat Completions |
+| `model` | 支持图片输入的模型名 |
+| `api_key` | 留空则回落到顶层 `api_key` |
+| `timeout_seconds` | 单次识别请求的无数据等待上限 |
+| `connect_timeout_seconds` | 连接建立超时 |
+| `max_retries` | 单区域失败后的重试次数 |
+| `retry_delay_seconds` | 重试间隔 |
+| `max_image_side` | 单个区域图片的最长边上限，超过会直接报错而不发送 |
+| `upscale_below_px` | 区域短边小于该值时自动放大（最多 3 倍） |
+| `alignment` | `auto` 表示由模型判断，也可强制 `left` / `center` / `right` |
+| `mask_mode` | `solid` 在文字下方加底色矩形，`none` 不加 |
+
+需注意 `max_image_side` 在 Python 侧校验，放大由 Photoshop 在存图前完成；两者配合控制单次请求的图片体积和费用。
 
 ## Debug 与 Dry-run
 

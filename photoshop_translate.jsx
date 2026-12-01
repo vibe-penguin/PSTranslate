@@ -12,6 +12,7 @@
     var OCR_GROUP_NAME = "PSTranslate OCR";
     var OCR_LAYER_PREFIX = "PST_OCR_";
     var OCR_MAX_UPSCALE = 3;
+    var activeSelectionPalette = null;
     var PROGRESS_SCAN_END = 2;
     var PROGRESS_EXPORT_START = 2;
     var PROGRESS_EXPORT_END = 12;
@@ -1480,7 +1481,27 @@
         return index < 10 ? "0" + index : String(index);
     }
 
-    function collectSelectionRegions(doc) {
+    function hasActiveSelection(doc) {
+        try {
+            var bounds = doc.selection.bounds;
+            return !!bounds && bounds.length === 4;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function closeActiveSelectionPalette() {
+        if (activeSelectionPalette) {
+            try {
+                activeSelectionPalette.close();
+            } catch (e) {
+            }
+            activeSelectionPalette = null;
+        }
+    }
+
+    function runRasterSession(doc, runToken) {
+        closeActiveSelectionPalette();
         var regions = [];
         var win = new Window("palette", "PSTranslate - Select text areas");
         win.orientation = "column";
@@ -1527,33 +1548,38 @@
             startButton.enabled = regions.length > 0;
         }
 
-        addButton.onClick = function () {
+        function addCurrentSelection(showAlerts) {
             var bounds;
             try {
                 bounds = doc.selection.bounds;
             } catch (e) {
-                alert("Make a rectangular selection first.");
-                return;
+                bounds = null;
             }
-            if (!bounds) {
-                alert("Make a rectangular selection first.");
-                return;
+            if (!bounds || bounds.length !== 4) {
+                if (showAlerts) {
+                    alert("Make a rectangular selection first.");
+                }
+                return false;
             }
 
             var normalized = normalizeBounds(bounds);
             if (normalized[2] - normalized[0] < 2 || normalized[3] - normalized[1] < 2) {
-                alert("The selection is too small.");
-                return;
+                if (showAlerts) {
+                    alert("The selection is too small.");
+                }
+                return false;
             }
 
             // Snap to whole pixels and clamp to the canvas.
             var left = Math.max(0, Math.round(normalized[0]));
             var top = Math.max(0, Math.round(normalized[1]));
-            var right = Math.min(doc.width.as("px"), Math.round(normalized[2]));
-            var bottom = Math.min(doc.height.as("px"), Math.round(normalized[3]));
+            var right = Math.min(Math.round(doc.width.as("px")), Math.round(normalized[2]));
+            var bottom = Math.min(Math.round(doc.height.as("px")), Math.round(normalized[3]));
             if (right - left < 2 || bottom - top < 2) {
-                alert("The selection is outside the canvas.");
-                return;
+                if (showAlerts) {
+                    alert("The selection is outside the canvas.");
+                }
+                return false;
             }
 
             regions.push({
@@ -1564,6 +1590,11 @@
             });
             doc.selection.deselect();
             refresh();
+            return true;
+        }
+
+        addButton.onClick = function () {
+            addCurrentSelection(true);
         };
 
         undoButton.onClick = function () {
@@ -1575,23 +1606,36 @@
             refresh();
         };
 
-        var accepted = false;
         startButton.onClick = function () {
-            accepted = true;
+            if (!regions.length) {
+                return;
+            }
             win.close();
+            activeSelectionPalette = null;
+            try {
+                startRasterProcessing(doc, regions, runToken);
+            } catch (e) {
+                log("Raster flow failed: " + e);
+                alert("PSTranslate failed:\n" + e +
+                    "\n\nLog:\n" + getLogFile().fsName);
+            }
         };
         cancelButton.onClick = function () {
-            accepted = false;
             win.close();
+            activeSelectionPalette = null;
+            log("Raster mode cancelled from the selection panel.");
         };
+
+        // Entering raster mode already required a selection; capture it right away.
+        if (hasActiveSelection(doc)) {
+            addCurrentSelection(false);
+        }
 
         refresh();
         win.show();
-        // Palettes may return from show() immediately; keep the script alive until closed.
-        while (win.visible) {
-            $.sleep(50);
-        }
-        return accepted && regions.length > 0 ? regions : null;
+        // Keep a reference so the palette is not collected while it waits for input.
+        activeSelectionPalette = win;
+        return win;
     }
 
     function getRegionImageFile(runToken, regionId) {
@@ -2048,13 +2092,19 @@
         return lines.join("\n");
     }
 
-    function runRasterFlow(doc, runToken, startedAt) {
+    function startRasterProcessing(doc, regions, runToken) {
+        var startedAt = new Date().getTime();
         var progressWindow = null;
         var ocrConfig = readOcrSettings();
+        var originalRulerUnits = app.preferences.rulerUnits;
         try {
-            var regions = collectSelectionRegions(doc);
-            if (!regions) {
-                return null;
+            if (!doc || !doc.visible) {
+                throw new Error("The source document is no longer open.");
+            }
+            app.preferences.rulerUnits = Units.PIXELS;
+
+            if (!regions || !regions.length) {
+                throw new Error("No text areas were selected.");
             }
 
             progressWindow = createProgressWindow(regions.length);
@@ -2118,6 +2168,7 @@
             return true;
         } finally {
             closeProgressWindow(progressWindow);
+            app.preferences.rulerUnits = originalRulerUnits;
         }
     }
 
@@ -2163,21 +2214,21 @@
         var progressWindow = null;
 
         if (mode === "raster") {
+            if (!hasActiveSelection(doc)) {
+                log("Raster mode aborted: no active selection.");
+                alert("No selection found.\n\n" +
+                    "Rasterized text mode needs a rectangular selection. " +
+                    "Drag a rectangular marquee around the text you want to translate, " +
+                    "then run the script again.\n\n" +
+                    "Use the text layer mode if this document still has editable text layers.");
+                return;
+            }
             try {
-                app.preferences.rulerUnits = Units.PIXELS;
-                runRasterFlow(doc, runToken, startedAt);
+                runRasterSession(doc, runToken);
             } catch (e) {
-                var rasterSeconds = elapsedSecondsSince(startedAt);
-                log("Raster flow failed after " + formatDuration(rasterSeconds) + ": " + e);
+                log("Could not open the raster selection panel: " + e);
                 alert("PSTranslate failed:\n" + e +
-                    "\n\nElapsed: " + formatDuration(rasterSeconds) +
                     "\n\nLog:\n" + getLogFile().fsName);
-            } finally {
-                try {
-                    doc.activeLayer = originalActiveLayer;
-                } catch (ignored) {
-                }
-                app.preferences.rulerUnits = originalRulerUnits;
             }
             return;
         }

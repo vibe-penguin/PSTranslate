@@ -1588,6 +1588,8 @@
                 width: right - left,
                 height: bottom - top
             });
+            log("Raster region " + formatRegionId(regions.length) + " added: " +
+                left + "," + top + " " + (right - left) + "x" + (bottom - top) + ".");
             doc.selection.deselect();
             refresh();
             return true;
@@ -1610,6 +1612,7 @@
             if (!regions.length) {
                 return;
             }
+            log("Raster processing requested with " + regions.length + " region(s).");
             win.close();
             activeSelectionPalette = null;
             try {
@@ -1635,6 +1638,7 @@
         win.show();
         // Keep a reference so the palette is not collected while it waits for input.
         activeSelectionPalette = win;
+        log("Raster selection panel opened.");
         return win;
     }
 
@@ -2215,13 +2219,11 @@
 
         if (mode === "raster") {
             if (!hasActiveSelection(doc)) {
-                log("Raster mode aborted: no active selection.");
+                log("Raster mode started without an active selection; opening the panel.");
                 alert("No selection found.\n\n" +
-                    "Rasterized text mode needs a rectangular selection. " +
-                    "Drag a rectangular marquee around the text you want to translate, " +
-                    "then run the script again.\n\n" +
-                    "Use the text layer mode if this document still has editable text layers.");
-                return;
+                    "Drag a rectangular marquee around one block of text, " +
+                    "then click \"Add area\" in the next window. " +
+                    "Repeat for every block you want to translate.");
             }
             try {
                 runRasterSession(doc, runToken);

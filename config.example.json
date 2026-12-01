@@ -4,6 +4,8 @@
   "model": "your-model-name",
   "target_language": "简体中文",
   "temperature": 0.2,
+  "stream": true,
+  "connect_timeout_seconds": 10,
   "timeout_seconds": 60,
   "batch_size": 20,
   "batch_max_chars": 6000,

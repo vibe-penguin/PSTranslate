@@ -25,13 +25,12 @@ PSTranslate 在 Photoshop 桌面版中递归读取当前 PSD 的文字图层，�
 | 文件 | 用途 |
 | --- | --- |
 | `photoshop_translate.jsx` | 推荐入口，一次完成导出、翻译和回写 |
-| `photoshop_export.jsx` | 手动 Debug：导出文字图层 JSON |
 | `ps_text_translate.py` | 调用 LLM、校验结果、写回 JSON |
-| `run_translate.bat` | 手动 Debug：在命令行运行 Python |
-| `photoshop_apply.jsx` | 手动 Debug：将 JSON 结果回写 Photoshop |
 | `config.example.json` | 配置模板，不包含真实 API key |
 | `tests/test_ps_text_translate.py` | Python 核心逻辑回归测试 |
 | `tests/test_json_compat.js` | JSON 兼容解析器开发测试 |
+
+早期的分步调试脚本已移到本地 `archive/manual-workflow/`，不参与主流程，也不会被 Git 跟踪。
 
 ## 环境要求
 
@@ -64,6 +63,8 @@ py -3 --version
   "model": "your-model-name",
   "target_language": "简体中文",
   "temperature": 0.2,
+  "stream": true,
+  "connect_timeout_seconds": 10,
   "timeout_seconds": 60,
   "batch_size": 20,
   "batch_max_chars": 6000,
@@ -81,16 +82,40 @@ py -3 --version
 | `model` | 服务商提供的模型标识 |
 | `target_language` | 目标语言，例如 `简体中文` |
 | `temperature` | 生成随机度，翻译建议保持较低值 |
-| `timeout_seconds` | 单次 HTTP 请求超时秒数 |
+| `stream` | 是否使用流式响应；默认 `true`，可避免模型长时间生成时整批超时重做 |
+| `connect_timeout_seconds` | 每个 API 网络地址的连接等待上限；默认 10 秒，避免失效地址占用完整响应超时时间 |
+| `timeout_seconds` | 连接成功后的网络无数据等待上限，不是整个请求的总时限 |
 | `batch_size` | 单次请求最多包含的文字图层数 |
 | `batch_max_chars` | 单次请求内所有受保护文本的总字符上限，不是单层上限 |
 | `max_retries` | 非超时错误的额外重试次数；多图层超时会直接拆小 batch |
 | `retry_delay_seconds` | 重试间隔秒数 |
 | `max_tokens` | 可选，限制模型最大输出 token |
 
-默认 `batch_size=20` 是当前实测较稳定的速度/超时平衡点。`batch_max_chars=6000` 是极端长文本的安全阀；普通图层较短时通常不会触发，也不会额外拖慢请求。
+默认 `batch_size=20` 是当前实测较稳定的速度/超时平衡点。`batch_max_chars=6000` 是极端长文本的安全阀；普通图层较短时通常不会触发，也不会额外拖慢请求。流式响应仍会在接收完整内容后统一校验 JSON、layerId 和占位符，不会改变写回规则；若 API 明确表示不支持流式响应，脚本会在本次运行中自动退回普通 JSON 响应。
 
 环境变量 `PST_LLM_API_KEY` 或 `OPENAI_API_KEY` 会优先覆盖配置文件中的 `api_key`，适合不希望把 key 明文写入文件的用户。
+
+### DeepSeek V4
+
+DeepSeek V4 的推荐配置为：
+
+```json
+{
+  "base_url": "https://api.deepseek.com",
+  "model": "deepseek-v4-flash"
+}
+```
+
+当 `base_url` 是 DeepSeek 官方域名且模型名为 `deepseek-v4-*` 时，Python 脚本会自动追加：
+
+```json
+{
+  "thinking": {"type": "disabled"},
+  "response_format": {"type": "json_object"}
+}
+```
+
+这样可以避免翻译任务进入不必要的 Thinking Mode，并要求 API 返回 JSON 对象。提示词中仍然明确要求 JSON，程序也会继续进行严格的 layerId、占位符和 JSON 校验。不要把 `deepseek-v4-pro` 当作提速选项；批量 PSD 翻译优先从 `deepseek-v4-flash` 开始测试。
 
 ## 一键使用
 
@@ -104,40 +129,7 @@ py -3 --version
 
 一键流程为每次运行生成独立的临时 JSON、进度文件和退出码文件。即使之前强制结束过 Photoshop、旧 Python 仍在后台完成任务，也不会覆盖下一次运行的数据。
 
-## 手动 Debug 流程
-
-需要分段定位问题时：
-
-1. 在 Photoshop 中运行 `photoshop_export.jsx`。
-2. 双击 `run_translate.bat`，或在项目目录执行：
-
-```bat
-run_translate.bat
-```
-
-3. 回到导出时的同一个 PSD，运行 `photoshop_apply.jsx`。
-
-手动流程使用固定临时文件：
-
-```text
-%TEMP%\PSTranslate\ps_text_layers.json
-```
-
-回写前会比较导出记录中的文档路径、名称或未保存文档 ID。如果当前 PSD 不匹配，脚本会停止，不会尝试用相同或碰巧重复的 `layerId` 回写其他文档。
-
 ## Debug 与 Dry-run
-
-命令行 Debug 模式会保留临时 JSON 并输出更详细日志：
-
-```bat
-run_translate.bat --debug
-```
-
-Dry-run 只验证 JSON、图层映射数据和占位符，不调用 LLM，也不修改 PSD：
-
-```bat
-run_translate.bat --dry-run --debug
-```
 
 一键脚本的开关位于 `photoshop_translate.jsx` 顶部：
 
@@ -176,11 +168,12 @@ Python 会验证：
 - 模型返回的每个 ID 都属于当前 batch，且没有缺失或重复。
 - `translatedText` 必须是非空字符串。
 - 所有占位符数量保持一致。
+- 目标为简体中文时，含日文假名的原文如果被模型原样返回，会判定为失败并只重试该图层。
 - 原文无结尾标点时，保守移除模型额外添加的结尾标点。
 
-如果当前 Photoshop 的 ExtendScript 环境没有原生 `JSON.parse`，`photoshop_translate.jsx` 和 `photoshop_apply.jsx` 会使用各自内嵌的兼容解析器。兼容解析器只解析标准 JSON，不使用 `eval`，也不会执行 JSON 中的表达式。
+如果当前 Photoshop 的 ExtendScript 环境没有原生 `JSON.parse`，`photoshop_translate.jsx` 会使用内嵌的兼容解析器。兼容解析器只解析标准 JSON，不使用 `eval`，也不会执行 JSON 中的表达式。
 
-模型返回可解析的 `translations` 后，Python 会逐个 `layerId` 校验并立即保留合法译文。缺少 ID、空译文、类型错误或占位符损坏时，只把对应失败图层组成更小的请求重试，不会重复翻译同批中已经成功的图层。只有整个响应无法解析、缺少 `translations` 结构或 API 请求失败时才重试当前完整 batch；多图层请求超时会立即二分拆小。最终失败的图层标记为 `error`，Photoshop 会跳过且继续处理其他图层。
+模型返回可解析的 `translations` 后，Python 会逐个 `layerId` 校验并立即保留合法译文。缺少 ID、空译文、类型错误、占位符损坏，或日文原文在简体中文任务中被原样返回时，只把对应失败图层组成更小的请求重试，不会重复翻译同批中已经成功的图层。只有整个响应无法解析、缺少 `translations` 结构或 API 请求失败时才重试当前完整 batch；多图层请求超时会立即二分拆小。最终失败的图层标记为 `error`，Photoshop 会跳过且继续处理其他图层。
 
 无需翻译的文字图层不会调用 LLM。如果 Photoshop 找到微软雅黑，这些图层仍会执行仅换字体；翻译失败或读取失败的图层会完全跳过。
 
@@ -223,7 +216,9 @@ Python 日志达到约 2 MB 后自动轮转，最多保留 3 个备份。日志�
 
 ### 进度长时间停在某个 batch
 
-先查看 `logs\ps_text_translate.log`。大 batch 超时后会自动拆分，因此一次超时不代表程序宕机。若单层也持续超时，可适当增加 `timeout_seconds`，或检查 API 服务状态。
+先查看 `logs\ps_text_translate.log`。日志中的 `API request started` 会记录连接/读取超时设置，`API response completed` 会显示实际使用 `stream` 还是 `json`。大 batch 超时后会自动拆分，因此一次超时不代表程序宕机。
+
+如果经常在连接阶段超时，可将 `connect_timeout_seconds` 调到 5–15 秒范围内测试；不建议为此增大 `timeout_seconds`。如果已经连接但长时间没有任何流式数据，再检查 API 服务状态，或适当增加 `timeout_seconds`。若服务商不支持流式 Chat Completions，可显式设置 `"stream": false`。如果日志出现 `finish_reason=length`，说明 API 输出被截断，应减小 batch 或提高 `max_tokens`。
 
 ### HTTP 401 / 403
 

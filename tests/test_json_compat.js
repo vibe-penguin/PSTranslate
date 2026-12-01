@@ -50,11 +50,7 @@ function testParser(parse) {
     assert.throws(() => parse('{"value":(function(){return 1;}())}'), /Invalid JSON/);
 }
 
-const applyParser = extractParser("photoshop_apply.jsx");
 const translateParser = extractParser("photoshop_translate.jsx");
-assert.strictEqual(applyParser, translateParser, "Embedded JSON parsers must remain identical.");
-
-testParser(loadParser(applyParser, "photoshop_apply.jsx"));
 testParser(loadParser(translateParser, "photoshop_translate.jsx"));
 
 console.log("embedded JSON compatibility parser tests passed");

@@ -19,15 +19,17 @@ Python 退出码：0 全部成功；1 未处理错误；2 JSON 或配置加载�
 
 ### 光栅文字模式（raster）
 
-模式选择由 `askTranslationMode()` 弹窗完成，选择 Rasterized text 后进入 `runRasterFlow()`：
+模式选择由 `askTranslationMode()` 弹窗完成，选择 Rasterized text 后进入 `runRasterSession()`。整个流程一次运行完成，不再逐个添加选区：
 
-1. `collectSelectionRegions()`：非模态 palette，用户逐段框选，点击 Add area 记录 `doc.selection.bounds`，编号 01、02……
-2. `buildOcrManifest()`：每段调用 `captureRegionToPng()` —— 复制文档 → 裁剪 → 小图放大（`ocr.upscale_below_px`，最多 3 倍）→ 展平 → 四角采样底色 → 存 PNG 到 `%TEMP%\PSTranslate\ocr_region_<runToken>_<id>.png`，同时写入 `ocr_manifest_<runToken>.json`。
-3. Python 以 `--ocr` 运行：读取 manifest，逐个区域调视觉 API，写回 `extractedText` / `alignment` / `bbox` / `status`。
-4. `applyOcrResultLayers()`：在 `PSTranslate OCR` 组内，先按 `mask_mode` 建底色矩形图层（颜色取自清单里的 `maskColor`），再建段落文字图层，字号按渲染高度迭代逼近，位置按 bbox 对齐。
+1. `runRasterSession()`：有选区就 `captureSelectionRegion()` 取当前选区，没有就用整张画布；`splitRegionIntoTiles()` 按 `OCR_TILE_SIDE`（1600px）把区域切成网格。
+2. `buildOcrManifest()`：每个切块调用 `captureRegionToPng()` —— 复制文档 → `crop([左,上,右,下])` → 小图放大（`ocr.upscale_below_px`，最多 3 倍）→ 展平 → 四角采样底色 → 存 PNG 到 `%TEMP%\PSTranslate\ocr_region_<runToken>_<id>.png`。整块选区的主流底色汇总为 `maskColor` 写入 manifest 的 `meta`，同时写入 `meta.region`（原始选区）。
+3. Python 以 `--ocr` 运行：读取 manifest，逐个切块调视觉 API。模型返回 `blocks` 数组（每块含 `text` / `alignment` / `bbox` / `color`），写回 `blocks`、`extractedText`、`alignment`、`bbox`、`status`。旧的单块 `{text, alignment, bbox}` 仍然兼容。
+4. `applyOcrResultLayers()`：在 `PSTranslate OCR` 组内，先按 `meta.region` + `meta.maskColor` 建**一层**底色图层 `PST_OCR_BG`，再按每个 `block` 建段落文字图层。字号按块高度估算；多行文字用块高除以行数设置 `leading` 匹配原行距；颜色优先用模型返回的 `color`，否则按底色亮度选黑/白。
 5. 之后复用原有的导出 → 翻译 → 回写流程，产物是最终译文。
 
 Python 侧 OCR 相关入口：`load_ocr_config`、`read_image_dimensions`（只读 PNG IHDR，不依赖 Pillow）、`encode_image_data_url`、`build_ocr_messages`、`parse_ocr_response`、`process_ocr_manifest`、`run_ocr`。
+
+关键坑：`tempDoc.crop()` 需要矩形 `[左, 上, 右, 下]`，传四角点会报 `Rectangle value expected`；不要用 `doc.visible` 判断文档是否打开（Photoshop Document 没有该属性）。
 
 ## 常用命令
 

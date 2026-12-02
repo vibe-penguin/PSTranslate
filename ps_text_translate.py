@@ -427,11 +427,15 @@ def build_ocr_messages(item: Dict[str, Any], config: Dict[str, Any]) -> List[Dic
     system_prompt = (
         "You are an OCR engine for Photoshop artwork. "
         "Transcribe the text in the image exactly as it appears, preserving line breaks. "
+        "The image may contain several separate text blocks (paragraphs, labels, captions). "
+        "Return one entry per visually separate block, in reading order. "
         "Return strict JSON only: "
-        "{\"text\":\"...\",\"alignment\":\"left|center|right\",\"bbox\":[x0,y0,x1,y1]}. "
-        "alignment describes how the text block sits inside the image. "
-        "bbox is the text block's position inside the image as normalized values from 0 to 1. "
-        "Omit a field when you are unsure. "
+        "{\"blocks\":[{\"text\":\"...\",\"alignment\":\"left|center|right\",\"bbox\":[x0,y0,x1,y1],\"color\":\"#RRGGBB\"}]}. "
+        "alignment describes how that block's lines are aligned. "
+        "bbox is that block's position inside the image as normalized values from 0 to 1. "
+        "color is the dominant text colour of that block as a hex string like #RRGGBB (the text itself, not the background). "
+        "Omit alignment, bbox or color when you are unsure, but always give text. "
+        "If the image has no text, return {\"blocks\":[]}. "
         "Do not translate, summarize or explain; the text is translated to %s later."
     ) % target_language
     request = {
@@ -475,9 +479,7 @@ def normalize_ocr_bbox(value: Any) -> Optional[List[float]]:
     return numbers
 
 
-def parse_ocr_response(raw: str, forced_alignment: Optional[str] = None) -> Dict[str, Any]:
-    data = extract_json_object(raw)
-
+def parse_ocr_block(data: Dict[str, Any], forced_alignment: Optional[str]) -> Dict[str, Any]:
     text = data.get("text")
     if not isinstance(text, str):
         raise TranslationError("OCR text must be a string.")
@@ -495,6 +497,42 @@ def parse_ocr_response(raw: str, forced_alignment: Optional[str] = None) -> Dict
         "text": normalized_text,
         "alignment": alignment,
         "bbox": normalize_ocr_bbox(data.get("bbox")),
+        "color": normalize_hex_color(data.get("color")),
+    }
+
+
+def normalize_hex_color(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r"#?([0-9a-fA-F]{6})", value.strip())
+    return match.group(1).upper() if match else None
+
+
+def parse_ocr_response(raw: str, forced_alignment: Optional[str] = None) -> Dict[str, Any]:
+    data = extract_json_object(raw)
+
+    raw_blocks = data.get("blocks")
+    if isinstance(raw_blocks, list):
+        blocks: List[Dict[str, Any]] = []
+        for entry in raw_blocks:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                blocks.append(parse_ocr_block(entry, forced_alignment))
+            except TranslationError as exc:
+                # One bad block must not discard the other blocks in the image.
+                logging.warning("Ignoring invalid OCR block: %s", exc)
+        if not blocks:
+            raise TranslationError("OCR response contained no usable text blocks.")
+    else:
+        blocks = [parse_ocr_block(data, forced_alignment)]
+
+    first = blocks[0]
+    return {
+        "text": "\n\n".join(block["text"] for block in blocks),
+        "alignment": first["alignment"],
+        "bbox": first["bbox"] if len(blocks) == 1 else None,
+        "blocks": blocks,
     }
 
 
@@ -514,6 +552,12 @@ def validate_ocr_payload(data: Dict[str, Any]) -> None:
             )
         seen[region_id] = index
         image_path = region.get("imagePath")
+        if region.get("status") == "capture_error":
+            # Cropping failed in Photoshop; this region is reported as failed later
+            # without invalidating the other regions.
+            if not isinstance(image_path, str):
+                region["imagePath"] = ""
+            continue
         if not isinstance(image_path, str) or not image_path.strip():
             raise ValueError("regions[%s].imagePath must be a non-empty string." % index)
 
@@ -593,6 +637,16 @@ def process_ocr_manifest(
         region_id = str(region.get("regionId", ""))
         image_path = Path(str(region.get("imagePath", "")))
 
+        if region.get("status") == "capture_error":
+            region["extractedText"] = ""
+            if not region.get("error"):
+                region["error"] = "Photoshop could not crop this region."
+            counts["failed"] += 1
+            logging.error("OCR region %s was not captured: %s", region_id, region["error"])
+            if progress:
+                progress.advance(1, "ocr", "OCR region %s was not captured." % region_id)
+            continue
+
         if not image_path.is_file():
             region["status"] = "error"
             region["error"] = "OCR image not found: %s" % image_path
@@ -632,6 +686,7 @@ def process_ocr_manifest(
         region["extractedText"] = result["text"]
         region["alignment"] = result["alignment"]
         region["bbox"] = result["bbox"]
+        region["blocks"] = result["blocks"]
         region["status"] = "extracted"
         region["error"] = ""
         counts["extracted"] += 1

@@ -507,6 +507,44 @@ class OcrCliTests(unittest.TestCase):
         self.assertEqual(2, exit_code)
 
 
+class OcrCaptureErrorTests(unittest.TestCase):
+    def test_capture_error_region_with_empty_image_path_does_not_reject_manifest(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            good = write_png(Path(temp_dir) / "good.png", 64, 32)
+            payload = {
+                "regions": [
+                    make_region(
+                        "01",
+                        "",
+                        imagePath="",
+                        status="capture_error",
+                        error="Illegal argument - argument 1",
+                    ),
+                    make_region("02", good),
+                ]
+            }
+            path = Path(temp_dir) / "ocr.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+
+            loaded = pst.load_ocr_json(path)
+
+            with mock.patch.object(
+                pst,
+                "call_chat_completion",
+                return_value=json.dumps({"text": "识别结果"}, ensure_ascii=False),
+            ) as call:
+                counts = pst.process_ocr_manifest(
+                    loaded,
+                    {"max_retries": 0, "retry_delay_seconds": 0},
+                )
+
+        self.assertEqual(1, call.call_count)
+        self.assertEqual({"extracted": 1, "failed": 1, "skipped": 0}, counts)
+        self.assertEqual("capture_error", loaded["regions"][0]["status"])
+        self.assertIn("Illegal argument", loaded["regions"][0]["error"])
+        self.assertEqual("extracted", loaded["regions"][1]["status"])
+
+
 class OcrKindDetection(unittest.TestCase):
     def test_region_ids_are_compared_as_strings(self):
         with tempfile.TemporaryDirectory() as temp_dir:

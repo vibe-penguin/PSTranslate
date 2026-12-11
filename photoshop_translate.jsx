@@ -1000,19 +1000,42 @@
         return fallback;
     }
 
-    function applyText(layer, translatedText, yaHeiFontName) {
-        var textItem = layer.textItem;
+    function applyTranslatedCopy(layer, translatedText, yaHeiFontName, suffix) {
+        // Keep the original text layer intact but hidden, and put the translation
+        // into a duplicate placed directly above it.
         var originalDisplayDialogs = app.displayDialogs;
+        var translatedLayer = null;
+        var originalVisible = layer.visible !== false;
+
         try {
             app.displayDialogs = DialogModes.NO;
 
+            translatedLayer = layer.duplicate();
             // Do not write size/color/position/alignment back here. In some PSDs,
             // Photoshop recomposes transformed type layers when those setters run.
             if (yaHeiFontName) {
-                textItem.font = yaHeiFontName;
+                translatedLayer.textItem.font = yaHeiFontName;
             }
-
-            textItem.contents = String(translatedText);
+            translatedLayer.textItem.contents = String(translatedText);
+            translatedLayer.name = String(layer.name) + suffix;
+            translatedLayer.visible = originalVisible;
+            layer.visible = false;
+            return translatedLayer;
+        } catch (e) {
+            // Do not leave a half-written duplicate or a hidden original behind.
+            if (translatedLayer) {
+                try {
+                    translatedLayer.remove();
+                } catch (removeError) {
+                    log("Could not remove the failed translated layer: " + removeError);
+                }
+            }
+            try {
+                layer.visible = originalVisible;
+            } catch (restoreError) {
+                log("Could not restore original layer visibility: " + restoreError);
+            }
+            throw e;
         } finally {
             app.displayDialogs = originalDisplayDialogs;
         }
@@ -1144,6 +1167,9 @@
 
         var layerMap = {};
         collectTextLayerMap(doc, layerMap);
+
+        var targetLanguage = String(meta.targetLanguage || "").replace(/^\s+|\s+$/g, "");
+        var translatedSuffix = " (" + (targetLanguage || "translated") + ")";
 
         var applied = 0;
         var fontOnly = 0;
@@ -1319,7 +1345,7 @@
                     item.status = "font_applied";
                     fontOnly++;
                 } else {
-                    applyText(layer, item.translatedText, yaHeiFontName);
+                    applyTranslatedCopy(layer, item.translatedText, yaHeiFontName, translatedSuffix);
                     item.status = "applied";
                     applied++;
                 }
@@ -1336,7 +1362,7 @@
             setProgressTarget(
                 progressWindow,
                 mapRange(i + 1, 0, layers.length, PROGRESS_APPLY_START, PROGRESS_APPLY_END),
-                (shouldApplyFontOnly ? "Updating font: " : "Replacing text layer: ") +
+                (shouldApplyFontOnly ? "Updating font: " : "Creating translated layer: ") +
                     (item.layerName || layerId),
                 i + 1,
                 layers.length,

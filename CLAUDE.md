@@ -57,6 +57,7 @@ JSX 部分无法在命令行验证，最终行为需在目标 Photoshop 版本�
 - 占位符（printf、`{name}`、换行、标签）替换为 `[[PST_PH_<HASH>_<n>]]` token；模型返回后每个 token 必须恰好出现一次，否则该图层判为失败。
 - 重试策略：响应可解析时只重试失败图层；整个响应无法解析或请求失败才重试整批；多图层超时直接二分拆小。最终失败的图层标记 `error`，JSX 跳过且继续处理其他图层。
 - JSX 不主动写回字号、颜色、位置、宽高或对齐，避免 Photoshop 重排变换过的文字图层；只设置字体和 `contents`。
+- 回写不覆盖原文：`applyTranslatedCopy()` 复制原图层 → 在副本上设置字体和 `contents` → 命名「原名 + (目标语言)」→ 隐藏原图层。副本可见性与原图层一致。若中途失败，会删除半成品副本并恢复原图层可见性。光栅模式的 OCR 原文图层同样适用。
 - JSX 运行于 ExtendScript（ES3 风格）：不要使用 `let`/`const`、箭头函数、模板字符串。`JSON.parse` 可能不存在，因此内嵌了 `PST_JSON_COMPAT_START` / `PST_JSON_COMPAT_END` 标记之间的兼容解析器；`tests/test_json_compat.js` 依赖这两个标记，不要删除或改名。
 - `config.json` 含真实 API key，已被 `.gitignore` 忽略；只修改 `config.example.json`。环境变量 `PST_LLM_API_KEY` / `OPENAI_API_KEY` 优先于配置文件。绝不提交、打印或在日志中输出 API key。
 - DeepSeek V4（官方域名 + `deepseek-v4-*`）会自动附加 `thinking: disabled` 和 `response_format: json_object`。

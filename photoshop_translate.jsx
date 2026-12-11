@@ -1000,7 +1000,7 @@
         return fallback;
     }
 
-    function applyTranslatedCopy(layer, translatedText, yaHeiFontName, suffix) {
+    function applyTranslatedCopy(layer, translatedText, yaHeiFontName) {
         // Keep the original text layer intact but hidden, and put the translation
         // into a duplicate placed directly above it.
         var originalDisplayDialogs = app.displayDialogs;
@@ -1017,7 +1017,7 @@
                 translatedLayer.textItem.font = yaHeiFontName;
             }
             translatedLayer.textItem.contents = String(translatedText);
-            translatedLayer.name = String(layer.name) + suffix;
+            translatedLayer.name = String(translatedText).replace(/\r/g, " ").substr(0, 60);
             translatedLayer.visible = originalVisible;
             layer.visible = false;
             return translatedLayer;
@@ -1167,9 +1167,6 @@
 
         var layerMap = {};
         collectTextLayerMap(doc, layerMap);
-
-        var targetLanguage = String(meta.targetLanguage || "").replace(/^\s+|\s+$/g, "");
-        var translatedSuffix = " (" + (targetLanguage || "translated") + ")";
 
         var applied = 0;
         var fontOnly = 0;
@@ -1345,7 +1342,7 @@
                     item.status = "font_applied";
                     fontOnly++;
                 } else {
-                    applyTranslatedCopy(layer, item.translatedText, yaHeiFontName, translatedSuffix);
+                    applyTranslatedCopy(layer, item.translatedText, yaHeiFontName);
                     item.status = "applied";
                     applied++;
                 }

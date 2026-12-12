@@ -9,7 +9,9 @@
 
     var DEBUG = false;
     var DRY_RUN = false;
-    var OCR_GROUP_NAME = "PSTranslate OCR";
+    var TRANSLATED_GROUP_NAME = "PSTranslate Translated";
+    var OCR_ORIGINAL_GROUP_NAME = "PSTranslate OCR Original";
+    var OCR_TRANSLATED_GROUP_NAME = "PSTranslate OCR Translated";
     var OCR_LAYER_PREFIX = "PST_OCR_";
     var OCR_MAX_UPSCALE = 3;
     var OCR_TILE_SIDE = 1600;
@@ -1152,7 +1154,7 @@
         }
     }
 
-    function applyTranslatedText(doc, jsonFile, progressWindow) {
+    function applyTranslatedText(doc, jsonFile, progressWindow, targetGroupName) {
         var payload = readJson(jsonFile);
         var meta = payload.meta || {};
         assertDocumentMatches(meta, doc);
@@ -1167,6 +1169,9 @@
 
         var layerMap = {};
         collectTextLayerMap(doc, layerMap);
+
+        var groupName = targetGroupName || TRANSLATED_GROUP_NAME;
+        var translatedGroup = null;
 
         var applied = 0;
         var fontOnly = 0;
@@ -1342,7 +1347,17 @@
                     item.status = "font_applied";
                     fontOnly++;
                 } else {
-                    applyTranslatedCopy(layer, item.translatedText, yaHeiFontName);
+                    var newLayer = applyTranslatedCopy(layer, item.translatedText, yaHeiFontName);
+                    if (!translatedGroup) {
+                        translatedGroup = findOrCreateLayerSet(doc, groupName);
+                    }
+                    if (newLayer) {
+                        try {
+                            newLayer.move(translatedGroup, ElementPlacement.PLACEATBEGINNING);
+                        } catch (moveError) {
+                            log("Could not move translated layer into group: " + moveError);
+                        }
+                    }
                     item.status = "applied";
                     applied++;
                 }
@@ -1393,6 +1408,10 @@
             }
         } else {
             log("Kept temp JSON for debug/dry-run/errors: " + jsonFile.fsName);
+        }
+
+        if (translatedGroup) {
+            moveLayerSetToTop(doc, translatedGroup);
         }
 
         return {
@@ -1760,15 +1779,25 @@
         log("Wrote OCR manifest with " + items.length + " region(s) to " + jsonFile.fsName);
     }
 
-    function findOrCreateOcrGroup(doc) {
+    function findOrCreateLayerSet(doc, name) {
         for (var i = 0; i < doc.layerSets.length; i++) {
-            if (doc.layerSets[i].name === OCR_GROUP_NAME) {
+            if (doc.layerSets[i].name === name) {
                 return doc.layerSets[i];
             }
         }
         var group = doc.layerSets.add();
-        group.name = OCR_GROUP_NAME;
+        group.name = name;
         return group;
+    }
+
+    function moveLayerSetToTop(doc, group) {
+        try {
+            if (doc.layers.length > 0 && doc.layers[0] !== group) {
+                group.move(doc.layers[0], ElementPlacement.PLACEBEFORE);
+            }
+        } catch (e) {
+            log("Could not move group " + group.name + " to the top: " + e);
+        }
     }
 
     function sampleDocumentCorners(tempDoc) {
@@ -1971,19 +2000,22 @@
             log("Microsoft YaHei font was not found for raster text mode.");
         }
 
-        var group = findOrCreateOcrGroup(doc);
+        var group = null;
+        var translatedGroup = null;
         var created = 0;
         var failed = 0;
         var skipped = 0;
 
         // One background layer for the whole selected area, below every text layer.
+        // It belongs to the translated group so hiding the original group keeps the mask.
         var backgroundLayer = null;
         if (maskMode === "solid" && meta.region && meta.maskColor && !DRY_RUN) {
             var previousDialogs = app.displayDialogs;
             try {
                 app.displayDialogs = DialogModes.NO;
+                translatedGroup = findOrCreateLayerSet(doc, OCR_TRANSLATED_GROUP_NAME);
                 backgroundLayer = createSolidFillLayer(
-                    group,
+                    translatedGroup,
                     OCR_LAYER_PREFIX + "BG",
                     meta.region,
                     String(meta.maskColor)
@@ -2032,6 +2064,9 @@
                     alignment: item.alignment,
                     bbox: item.bbox
                 }];
+                if (!group) {
+                    group = findOrCreateLayerSet(doc, OCR_ORIGINAL_GROUP_NAME);
+                }
                 for (var b = 0; b < blocks.length; b++) {
                     var layerName = OCR_LAYER_PREFIX + item.regionId + "_" + formatRegionId(b + 1);
                     createTextLayerForRegion(group, item, blocks[b], layerName, yaHeiFontName);
@@ -2055,6 +2090,13 @@
             writeJson(jsonFile, payload);
         } catch (writeError) {
             log("Could not write OCR apply status: " + writeError);
+        }
+
+        if (group) {
+            moveLayerSetToTop(doc, group);
+        }
+        if (translatedGroup) {
+            moveLayerSetToTop(doc, translatedGroup);
         }
 
         var keep = DEBUG || DRY_RUN || failed > 0;
@@ -2096,8 +2138,9 @@
         lines.push("Areas skipped: " + applyResult.skipped);
         lines.push("Areas failed: " + applyResult.failed);
         lines.push("");
-        lines.push("The original pixels were left untouched; new layers are in \"" +
-            OCR_GROUP_NAME + "\".");
+        lines.push("The original pixels were left untouched; recognized originals are in \"" +
+            OCR_ORIGINAL_GROUP_NAME + "\" and translations in \"" +
+            OCR_TRANSLATED_GROUP_NAME + "\".");
         return lines.join("\n");
     }
 
@@ -2162,7 +2205,7 @@
                 throw new Error("Python translation failed. Exit code: " + translateExit);
             }
 
-            var translateApply = applyTranslatedText(doc, translateJson, progressWindow);
+            var translateApply = applyTranslatedText(doc, translateJson, progressWindow, OCR_TRANSLATED_GROUP_NAME);
             var totalSeconds = elapsedSecondsSince(startedAt);
 
             closeProgressWindow(progressWindow);
